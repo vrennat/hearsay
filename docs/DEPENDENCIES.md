@@ -1,17 +1,16 @@
 # Dependencies
 
-Verified against source on 2026-10-23. Paths are relative to the FluidAudio checkout at tag `v0.17.7`. **INFERRED** marks a conclusion drawn from reading code, as opposed to a signature or constant read directly from it.
+Verified against source on 2026-10-23 and updated on 2026-12-01 for FluidAudio `v0.18.5`. **INFERRED** marks a conclusion drawn from reading code, as opposed to a signature or constant read directly from it.
 
 ## Pin
 
 ```swift
-// swift-tools-version: 6.2   // needed: `.macOS(.v26)` only exists in PackageDescription 6.2
-.package(url: "https://github.com/FluidInference/FluidAudio.git", exact: "0.17.7"),
+// swift-tools-version: 6.3   // `.macOS(.v26)` on Apple Silicon
+.package(url: "https://github.com/FluidInference/FluidAudio.git", exact: "0.18.5", traits: ["Diarizer"]),
 // target dependency: .product(name: "FluidAudio", package: "FluidAudio")
 ```
 
-- `Package.swift` (tools 6.0) and `Package@swift-6.2.swift`: platform minimum is `.macOS(.v14)`. There are no external package dependencies and no `unsafeFlags`. C targets are `FastClusterWrapper` and `MachTaskSelfWrapper`, built with `cxxLanguageStandard: .cxx17`.
-- There is one binary target, `NemoTextProcessing.xcframework` (about 8 MB per slice, used for TTS and ITN text normalization). We do not need it. With a 6.2 manifest you can opt out with `.package(url: ..., exact: "0.17.7", traits: [])`. After that, `TextNormalizer` passes text through unchanged.
+- `Package@swift-6.2.swift`: platform minimum is `.macOS(.v14)`. Passing `traits: ["Diarizer"]` compiles ASR, VAD and Diarizer (`OfflineDiarizerManager`, `SortformerDiarizer`, `Nemotron3Diarizer`, `LSEENDDiarizer`, `CampPlusEmbedder`) while excluding `TTS` (`LuxTtsG2pResources`) and the unused `NemoTextProcessing.xcframework` binary target (~8 MB per slice).
 - The library is built in Swift 6 mode. Our targets in Swift 5 mode can depend on it (INFERRED; see the Build check section).
 - The `fluidaudiocli` executable ships in the same package. It is not linked unless we depend on it.
 
@@ -170,15 +169,19 @@ d.reset(); d.cleanup()
   - up to 10 speakers, 100 ms frames, about 900 ms tentative;
   - fastest on CPU;
   - per `Documentation/Diarization/LS-EEND.md`: more prone to false alarms, and speaker identity is local to the recording.
-- **Sortformer**:
-  - `SortformerDiarizer(config: .default, timelineConfig: .sortformerDefault)`; load with `SortformerModels.loadFromHuggingFace(config:cacheDirectory:computeUnits:)` and then `initialize(models:)`;
-  - at most 4 speakers, 80 ms frames, the most stable identities;
-  - misses quiet speech;
+- **Sortformer v2.1** (default live diarizer in `0.2.0`):
+  - `SortformerDiarizer(config: .default, timelineConfig: ...)`; load with `SortformerModels.loadFromHuggingFace(config:cacheDirectory:computeUnits:)` and then `initialize(models:)`; `.efficientV2_1` is also available;
+  - 16 kHz native audio, up to 4 simultaneous raw speaker tracks, 80 ms frames, ~28–31x real-time on M4 Pro; separates shared-room conference mics and overlapping speech reliably;
+  - combined in `LiveVoiceClusterer` with `OfflineDiarizerManager.embedSpans` (256-d WeSpeaker) + `PLDATransform` (128-d `rho` + `pldaPsi`) + online `VBx` so sequential non-overlapping remote speakers and >4-person calls split cleanly without merging shared-room tracks;
   - repo `FluidInference/diar-streaming-sortformer-coreml`; NVIDIA Open Model License.
-- Both support `enrollSpeaker(withAudio:sourceSampleRate:named:...)`. The docs say Sortformer enrollment is the reliable one.
+- **Nemotron 3 Streaming Diarizer** (`0.18.5`):
+  - `Nemotron3Diarizer(config: .fast32 /* or .low, .fast */, models: try await Nemotron3Models.loadFromHuggingFace(config:))`;
+  - 16 kHz native audio, up to 8 speakers, ~96x real-time (`fast32`).
+- `OfflineDiarizerManager.embedSpans(audioSource: ArrayAudioSampleSource(samples:), spans:)` (`0.18.5`) embeds arbitrary `[Range<TimeInterval>]` spans directly without running segmentation, repeating short spans across the fbank window with exact frame weights, and pairs with `ZeroVoteReembed(enabled: true, minDurationSeconds: 0.4)` on `OfflineDiarizerConfig` to rescue short `< 1 s` turns during reconstruction.
+- Both LS-EEND and Sortformer support `enrollSpeaker(withAudio:sourceSampleRate:named:...)`. The docs say Sortformer enrollment is the reliable one.
 - `DiarizerManager` (`Diarizer/Core/DiarizerManager.swift`) is the legacy pyannote 3.1 online pipeline. The docs rank it last, so do not use it.
 
-**Recommendation for the post-call pipeline:** run `OfflineDiarizerManager` per track. For the live view, LS-EEND (`.ami`) or Sortformer, if a live speaker split is ever needed.
+**Recommendation:** run `OfflineDiarizerManager` (`stepRatio = 0.1`, `ZeroVoteReembed`, plus 16 kHz Sortformer v2.1 shared-room rescue when `>= 88%` of call speech collapses into one cluster) per track in the post-call pipeline, and `Sortformer v2.1` + `LiveVoiceClusterer` (`PLDASpanEmbedder` + online `VBx`) in the live view.
 
 ## 4. Speaker embeddings: CAM++
 
@@ -206,8 +209,10 @@ Dropped; see the Pin section.
 | Component | Default folder under `~/Library/Application Support/FluidAudio/Models/` | Custom dir |
 |---|---|---|
 | Batch TDT v3 | `parakeet-tdt-0.6b-v3-coreml` | `AsrModels.download(to:)`, `load(from:)` |
+| CTC 110M keyword spotter | `parakeet-ctc-110m-coreml` | `CtcModels.downloadAndLoad(to:, variant: .ctc110m)` |
 | Unified streaming | `parakeet-unified-en-0.6b-coreml` | `loadModels(to:)` (base dir), `loadModels(from:)` |
-| Offline diarizer | `speaker-diarization-coreml` | `prepareModels(directory:)`, `OfflineDiarizerModels.load(from:)` |
+| Offline diarizer + PLDA | `speaker-diarization-coreml` | `prepareModels(directory:)`, `OfflineDiarizerModels.load(from:)` |
+| Sortformer v2.1 | `diar-streaming-sortformer-coreml` | `SortformerModels.loadFromHuggingFace(config:, cacheDirectory:)` |
 | LS-EEND | `ls-eend-coreml/...` | `initialize(variant:..., cacheDirectory:)` |
 | CAM++ | `campplus-coreml` | `load(from:)` only (download is fixed) |
 
