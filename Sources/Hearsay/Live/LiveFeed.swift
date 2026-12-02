@@ -17,6 +17,7 @@ final class LiveFeed: @unchecked Sendable {
     private var streams: [StreamKind: StreamState] = [:]
     private var continuation: AsyncStream<Chunk>.Continuation?
     private var consumer: Task<Void, Never>?
+    private var dictationMicSink: (@Sendable ([Float]) -> Void)?
     private var failures = 0
 
     struct Chunk: Sendable { let kind: StreamKind; let samples: [Float]; let offset: Double }
@@ -26,15 +27,27 @@ final class LiveFeed: @unchecked Sendable {
         var inputFormat: AVAudioFormat?
         var pending: [Float] = []
         var pendingOffset: Double?
-        /// Meeting time just past the last converted sample, to place samples of the next buffer.
-        var nextOffset: Double?
+        var timeline = StreamTimeline(sampleRate: 16_000)
     }
 
     static let outputFormat = AVAudioFormat(commonFormat: .pcmFormatFloat32, sampleRate: 16_000, channels: 1, interleaved: false)!
 
-    /// Starts a live transcript for the meeting. `onLines` runs on the main actor at each save.
-    func begin(meetingID: String, store: MeetingStore, startHost: UInt64,
-               onLines: @escaping @MainActor ([LiveLine]) -> Void) {
+    var isCapturingMic: Bool {
+        lock.lock(); defer { lock.unlock() }
+        return continuation != nil
+    }
+
+    /// Allows `DictationController` to tap the already-running 16 kHz mono mic stream during a live
+    /// meeting recording instead of opening a competing `AVAudioEngine` on the hardware input device.
+    func setDictationSink(_ sink: (@Sendable ([Float]) -> Void)?) {
+        lock.lock(); defer { lock.unlock() }
+        dictationMicSink = sink
+    }
+
+    /// Starts a live transcript for the meeting. `onLines` and `onInferredNames` run on the main actor.
+    func begin(meetingID: String, store: MeetingStore, startHost: UInt64, userName: String? = nil,
+               onLines: @escaping @Sendable @MainActor ([LiveLine]) -> Void,
+               onInferredNames: (@Sendable @MainActor ([String: String]) -> Void)? = nil) {
         let (stream, cont) = AsyncStream<Chunk>.makeStream(bufferingPolicy: .unbounded)
         lock.lock()
         startHostSeconds = HostClock.seconds(startHost)
@@ -44,9 +57,23 @@ final class LiveFeed: @unchecked Sendable {
         lock.unlock()
         let log = self.log
         let task = Task.detached(priority: .userInitiated) { [weak self] in
-            await LiveTranscriber.shared.begin(meetingID: meetingID, store: store, onLines: { lines in
-                Task { @MainActor in onLines(lines) }
-            })
+            let myFirst = userName.map(Naming.firstName).flatMap { $0.isEmpty ? nil : $0 }
+            let vp = myFirst.map { Voiceprint.pldaSamples(store: store, firstName: $0, excluding: meetingID) } ?? []
+            let known = KnownVoices.samples(store: store, excluding: meetingID).filter { $0.pldaRho != nil }
+            let autoName = LiveAutoNameContext(myFirstName: myFirst, voiceprintPlda: vp, knownSamples: known)
+            let inferredCallback: (@Sendable ([String: String]) -> Void)?
+            if let onInferredNames {
+                inferredCallback = { inferred in Task { @MainActor in onInferredNames(inferred) } }
+            } else {
+                inferredCallback = nil
+            }
+            await LiveTranscriber.shared.begin(
+                meetingID: meetingID,
+                store: store,
+                autoName: autoName,
+                onLines: { lines in Task { @MainActor in onLines(lines) } },
+                onInferredNames: inferredCallback
+            )
             do { try await LiveTranscriber.shared.preload() } catch { log.error("Live engines did not load: \(error)") }
             for await c in stream {
                 do { try await LiveTranscriber.shared.append(c.samples, at: c.offset, stream: c.kind) } catch {
@@ -64,6 +91,10 @@ final class LiveFeed: @unchecked Sendable {
 
     /// Audio thread. Converts and copies before returning (the tap's buffer does not own its memory).
     func push(_ kind: StreamKind, _ buffer: AVAudioPCMBuffer, hostTime: UInt64) {
+        var forwardToDictation: ((@Sendable ([Float]) -> Void), [Float])?
+        defer {
+            if let (sink, samples) = forwardToDictation { sink(samples) }
+        }
         lock.lock(); defer { lock.unlock() }
         guard let cont = continuation, let st = streams[kind], buffer.frameLength > 0 else { return }
         // Active-channel fold first (`ChannelFold`): the converter's own downmix averages dead
@@ -87,18 +118,24 @@ final class LiveFeed: @unchecked Sendable {
         }
         guard status != .error, out.frameLength > 0, let ch = out.floatChannelData else { return }
         let n = Int(out.frameLength)
-        // The resampler holds a few samples back, so place output by the buffer's own time unless that
-        // would overlap what is already placed (then continue from the previous end).
+        if kind == .mic, let sink = dictationMicSink {
+            forwardToDictation = (sink, Array(UnsafeBufferPointer(start: ch[0], count: n)))
+        }
         let bufferTime = HostClock.seconds(hostTime) - startHostSeconds
-        let offset = max(bufferTime, st.nextOffset ?? bufferTime)
-        if st.pendingOffset == nil { st.pendingOffset = offset }
-        else if let next = st.nextOffset, offset - next > 0.05 {
+        let hadPrevious = st.timeline.startOffset != nil
+        let place = st.timeline.place(bufferAt: bufferTime, frames: n)
+        if place.pad > 0, hadPrevious {
             // A gap (the tap goes quiet when nothing plays): flush what we have; the transcriber pads.
             flush(kind, st, cont)
-            st.pendingOffset = offset
         }
-        st.pending.append(contentsOf: UnsafeBufferPointer(start: ch[0], count: n))
-        st.nextOffset = offset + Double(n) / Self.outputFormat.sampleRate
+        let keep = n - place.skip
+        guard keep > 0 else { return }
+        if st.pendingOffset == nil {
+            let start = st.timeline.startOffset ?? max(0, bufferTime)
+            let firstKeptFrame = st.timeline.framesWritten - Int64(keep)
+            st.pendingOffset = start + Double(firstKeptFrame) / Self.outputFormat.sampleRate
+        }
+        st.pending.append(contentsOf: UnsafeBufferPointer(start: ch[0] + place.skip, count: keep))
         if Double(st.pending.count) / Self.outputFormat.sampleRate >= Self.chunkSeconds { flush(kind, st, cont) }
     }
 

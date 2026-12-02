@@ -76,6 +76,10 @@ enum CA {
         try get(system, kAudioHardwarePropertyDefaultOutputDevice, initial: AudioObjectID(kAudioObjectUnknown))
     }
 
+    static func defaultInputDevice() throws -> AudioObjectID {
+        try get(system, kAudioHardwarePropertyDefaultInputDevice, initial: AudioObjectID(kAudioObjectUnknown))
+    }
+
     static func deviceUID(_ device: AudioObjectID) -> String? { string(device, kAudioDevicePropertyDeviceUID) }
 
     /// Core Audio process object for a pid, or nil if that process has no audio client.

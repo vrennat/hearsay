@@ -17,11 +17,14 @@ final class CallAppMonitor {
     /// Some app other than us (and dictation) is running mic input now: a call app holding audio.
     /// End detection's "call ended" rule watches this go false.
     private(set) var callAppAudio = false
+    /// Some other process on the Mac is actively outputting audio right now (`kAudioProcessPropertyIsRunningOutput`).
+    private(set) var otherAppPlayingOutput = false
 
     init(tap: SystemTapCapture) { self.tap = tap }
 
     func start() {
         tracker = CallAppTracker(ownPID: getpid(), alreadyRunning: Self.inputProcesses().map(\.tracked))
+        poll()
         let t = Timer(timeInterval: 1, repeats: true) { [weak self] _ in self?.poll() }
         RunLoop.main.add(t, forMode: .common)
         timer = t
@@ -36,13 +39,19 @@ final class CallAppMonitor {
         guard var tracker else { return }
         let current = Self.inputProcesses()
         let known = tracker.knownBundleIDs
-        let fresh = tracker.poll(current.map(\.tracked), now: ProcessInfo.processInfo.systemUptime)
+        let fresh = tracker.poll(
+            current.map(\.tracked),
+            now: ProcessInfo.processInfo.systemUptime,
+            pauseOnFreshStart: tap.usesHardwareSubdevice
+        )
         self.tracker = tracker
         callAppAudio = current.contains { !CallAppPolicy.isIgnored(bundleID: $0.bundleID, pid: $0.pid, ownPID: getpid()) }
+        otherAppPlayingOutput = Self.anyOtherProcessRunningOutput(ownPID: getpid())
         guard let pid = fresh.first, let proc = current.first(where: { $0.pid == pid }) else { return }
         let name = proc.bundleID ?? "pid \(pid)"
-        let again = proc.bundleID.map { known.contains($0.lowercased()) } == true
-        let token = tap.pause(reason: again ? "\(name) restarted mic input and has no input device after \(Int(CallAppPolicy.blockedGrace)) s"
+        let again = proc.bundleID.map { known.contains($0.lowercased()) } == true || !tap.usesHardwareSubdevice
+        let grace = tap.usesHardwareSubdevice ? CallAppPolicy.blockedGrace : CallAppPolicy.tapOnlyBlockedGrace
+        let token = tap.pause(reason: again ? "\(name) has no input device after \( String(format: "%.1f", grace) ) s"
                                             : "\(name) started mic input")
         waitForInputDevice(proc.object, name: name, token: token, deadline: Date().addingTimeInterval(CallAppPolicy.inputDeviceWait))
     }
@@ -79,5 +88,15 @@ final class CallAppMonitor {
                   let pid = try? CA.get(obj, kAudioProcessPropertyPID, initial: pid_t(0)) else { return nil }
             return Proc(object: obj, pid: pid, bundleID: CA.string(obj, kAudioProcessPropertyBundleID))
         }
+    }
+
+    static func anyOtherProcessRunningOutput(ownPID: pid_t) -> Bool {
+        let objects = (try? CA.array(CA.system, kAudioHardwarePropertyProcessObjectList, of: AudioObjectID.self)) ?? []
+        for obj in objects {
+            guard let running = try? CA.get(obj, kAudioProcessPropertyIsRunningOutput, initial: UInt32(0)), running != 0,
+                  let pid = try? CA.get(obj, kAudioProcessPropertyPID, initial: pid_t(0)), pid != ownPID else { continue }
+            return true
+        }
+        return false
     }
 }

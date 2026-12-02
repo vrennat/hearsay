@@ -1,10 +1,11 @@
 import AVFoundation
+import CoreAudio
 import HearsayCore
 
 /// Mic through AVAudioEngine with voice processing OFF (it stops Zoom and Meet hearing the user and
 /// turns call audio down; echo is removed from the transcript instead). Rebuilds itself on device
-/// changes; `RestartGeneration` makes an older rebuild chain stop when a newer one or `stop()` begins.
-/// Main-thread API; buffers arrive on the engine's tap thread.
+/// changes once the input device settles (`OutputSettle`); `RestartGeneration` makes an older rebuild
+/// chain stop when a newer one or `stop()` begins. Main-thread API; buffers arrive on the engine's tap thread.
 final class MicCapture {
     private let log = HSLog("mic")
     private let url: URL
@@ -12,6 +13,10 @@ final class MicCapture {
     private let generation = RestartGeneration()
     private var engine: AVAudioEngine?
     private var configObserver: NSObjectProtocol?
+    private var removeInputListener: (() -> Void)?
+    private var removeDeviceListeners: (() -> Void)?
+    private var watchedInput = AudioObjectID(kAudioObjectUnknown)
+    private var lastInputChange: Double?
     private(set) var writer: CAFStreamWriter?
     private var stopped = false
     /// Called on the tap thread with (dBFS, host seconds).
@@ -28,10 +33,17 @@ final class MicCapture {
 
     func start() throws {
         stopped = false
+        if let input = try? CA.defaultInputDevice() { watch(input) }
         try build()
+        removeInputListener = CA.listen(CA.system, kAudioHardwarePropertyDefaultInputDevice) { [weak self] in
+            guard let self else { return }
+            self.inputChanged()
+            if let input = try? CA.defaultInputDevice() { self.watch(input) }
+            self.restart(reason: "default input device changed")
+        }
     }
 
-    /// Tears the engine down and rebuilds it (device change, silent-mic retry).
+    /// Tears the engine down and rebuilds it once the input device has settled.
     func restart(reason: String) {
         guard !stopped else { return }
         let token = generation.begin()
@@ -40,8 +52,18 @@ final class MicCapture {
         DispatchQueue.main.asyncAfter(deadline: .now() + 0.5) { [weak self] in self?.retry(token, attempt: 1) }
     }
 
-    private func retry(_ token: RestartGeneration.Token, attempt: Int) {
+    private func retry(_ token: RestartGeneration.Token, attempt: Int, waitingSince: Double? = nil) {
         guard generation.isCurrent(token), !stopped else { return }
+        let now = ProcessInfo.processInfo.systemUptime
+        let since = waitingSince ?? now
+        let wait = OutputSettle.wait(now: now, lastChange: lastInputChange, waitingSince: since, quiet: 1.5, maxWait: 10)
+        if wait > 0 {
+            if waitingSince == nil { log.info("Waiting for the input device to settle before rebuilding mic") }
+            DispatchQueue.main.asyncAfter(deadline: .now() + wait) { [weak self] in
+                self?.retry(token, attempt: attempt, waitingSince: since)
+            }
+            return
+        }
         do {
             try build()
             log.info("Mic engine rebuilt (attempt \(attempt))")
@@ -56,8 +78,24 @@ final class MicCapture {
     func stop() -> AudioStream? {
         stopped = true
         generation.cancel()
+        removeInputListener?()
+        removeInputListener = nil
+        removeDeviceListeners?()
+        removeDeviceListeners = nil
+        watchedInput = AudioObjectID(kAudioObjectUnknown)
         teardown()
         return writer?.finish()
+    }
+
+    private func inputChanged() { lastInputChange = ProcessInfo.processInfo.systemUptime }
+
+    private func watch(_ input: AudioObjectID) {
+        guard input != kAudioObjectUnknown, input != watchedInput else { return }
+        removeDeviceListeners?()
+        watchedInput = input
+        let rate = CA.listen(input, kAudioDevicePropertyNominalSampleRate) { [weak self] in self?.inputChanged() }
+        let streams = CA.listen(input, kAudioDevicePropertyStreams) { [weak self] in self?.inputChanged() }
+        removeDeviceListeners = { rate(); streams() }
     }
 
     private func build() throws {

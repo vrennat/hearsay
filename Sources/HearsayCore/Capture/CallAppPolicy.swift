@@ -14,6 +14,8 @@ public enum CallAppPolicy {
     /// A known app that restarts input pauses the tap only if it is still running input with no input
     /// device after this long (the blocked-Zoom signature).
     public static let blockedGrace: TimeInterval = 5
+    /// Faster rescue grace when using a pure tap-only aggregate device (no hardware subdevice held).
+    public static let tapOnlyBlockedGrace: TimeInterval = 2.5
     /// A start of input counts as a restart only within this long of the same pid or bundle id stopping.
     public static let restartWindow: TimeInterval = 10
 
@@ -62,7 +64,10 @@ public struct CallAppTracker: Sendable {
     private func isLive(_ p: Proc) -> Bool { !CallAppPolicy.isIgnored(bundleID: p.bundleID, pid: p.pid, ownPID: ownPID) }
 
     /// Pids to pause the tap for, from the processes running input now (`now` in seconds, any clock).
-    public mutating func poll(_ current: [Proc], now: Double) -> [Int32] {
+    /// When `pauseOnFreshStart` is false (pure tap-only aggregate device, which holds no physical audio
+    /// subdevice), routine mic starts do not tear down the tap — only processes stuck without an input
+    /// device for `tapOnlyBlockedGrace` trigger a rescue pause.
+    public mutating func poll(_ current: [Proc], now: Double, pauseOnFreshStart: Bool = true) -> [Int32] {
         let live = current.filter(isLive)
         let livePIDs = Set(live.map(\.pid))
         for (pid, bundle) in previousLive where !livePIDs.contains(pid) {
@@ -70,14 +75,24 @@ public struct CallAppTracker: Sendable {
             if let bundle { bundleStopped[bundle] = now }
         }
         var pause: [Int32] = []
+        let grace = pauseOnFreshStart ? CallAppPolicy.blockedGrace : CallAppPolicy.tapOnlyBlockedGrace
         for p in live where !previous.contains(p.pid) {
-            if isRestart(p, now: now) { restartedAt[p.pid] = now } else { pause.append(p.pid) }
+            if !pauseOnFreshStart {
+                if !p.hasInputDevice { restartedAt[p.pid] = now }
+            } else if isRestart(p, now: now) {
+                restartedAt[p.pid] = now
+            } else {
+                pause.append(p.pid)
+            }
         }
         for p in live {
+            if !pauseOnFreshStart, !p.hasInputDevice, restartedAt[p.pid] == nil {
+                restartedAt[p.pid] = now
+            }
             guard let since = restartedAt[p.pid] else { continue }
             if p.hasInputDevice {
                 restartedAt[p.pid] = nil
-            } else if now - since >= CallAppPolicy.blockedGrace {
+            } else if now - since >= grace {
                 restartedAt[p.pid] = nil
                 pause.append(p.pid)
             }
@@ -117,7 +132,9 @@ public enum OutputSettle {
     public static let maxWait: TimeInterval = 15
 
     /// Seconds still to wait (0: build now). All times in seconds on one monotonic clock.
-    public static func wait(now: Double, lastChange: Double?, waitingSince: Double) -> Double {
+    public static func wait(now: Double, lastChange: Double?, waitingSince: Double,
+                            quiet: TimeInterval = OutputSettle.quiet,
+                            maxWait: TimeInterval = OutputSettle.maxWait) -> Double {
         guard let lastChange else { return 0 }
         return max(0, min(lastChange + quiet - now, waitingSince + maxWait - now))
     }

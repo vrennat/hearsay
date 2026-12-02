@@ -34,6 +34,8 @@ final class SystemTapCapture {
     private var rateCheckPending = false
     private(set) var writer: CAFStreamWriter?
     private(set) var isRunning = false
+    /// False in pure tap-only mode (default); true only if CoreAudio required a hardware subdevice fallback.
+    private(set) var usesHardwareSubdevice = false
     private var stopped = false
     var onBuffer: (@Sendable (Float, Double) -> Void)?
     /// Every buffer and its host time, on the IO queue (the live transcript). The buffer does not own
@@ -140,24 +142,53 @@ final class SystemTapCapture {
             throw OSStatusError(status: -1, what: "tap format")
         }
 
-        let output = try CA.defaultOutputDevice()
-        guard let outputUID = CA.deviceUID(output) else { throw OSStatusError(status: -1, what: "output device UID") }
-        watch(output)
-        let config: [String: Any] = [
+        let output = try? CA.defaultOutputDevice()
+        if let output { watch(output) }
+
+        // Prefer a pure tap-only private aggregate device: it opens zero physical input/output streams,
+        // runs natively at the tap's 48 kHz format (avoiding 44.1/24 kHz hardware subdevice rate mismatches),
+        // and never blocks Zoom, WebRTC, FaceTime, or AirPods HFP profile switches.
+        let tapOnlyConfig: [String: Any] = [
             kAudioAggregateDeviceNameKey: "Hearsay Tap",
             kAudioAggregateDeviceUIDKey: "com.tannervass.hearsay.tap.\(UUID().uuidString)",
-            kAudioAggregateDeviceMainSubDeviceKey: outputUID,
             kAudioAggregateDeviceIsPrivateKey: true,
-            kAudioAggregateDeviceIsStackedKey: false,
             kAudioAggregateDeviceTapAutoStartKey: true,
-            kAudioAggregateDeviceSubDeviceListKey: [[kAudioSubDeviceUIDKey: outputUID]],
             kAudioAggregateDeviceTapListKey: [[
-                kAudioSubTapDriftCompensationKey: true,
+                kAudioSubTapDriftCompensationKey: false,
                 kAudioSubTapUIDKey: description.uuid.uuidString,
             ]],
         ]
         var agg = AudioObjectID(kAudioObjectUnknown)
-        try check(AudioHardwareCreateAggregateDevice(config as CFDictionary, &agg), "AudioHardwareCreateAggregateDevice")
+        let tapOnlyStatus = AudioHardwareCreateAggregateDevice(tapOnlyConfig as CFDictionary, &agg)
+        let skip: Int
+        let outputDesc: String
+        if tapOnlyStatus == noErr, agg != kAudioObjectUnknown {
+            usesHardwareSubdevice = false
+            skip = 0
+            outputDesc = "tap-only"
+        } else {
+            log.info("Tap-only aggregate unavailable (OSStatus \(tapOnlyStatus)); falling back to output subdevice")
+            guard let output, let outputUID = CA.deviceUID(output) else {
+                throw OSStatusError(status: tapOnlyStatus, what: "AudioHardwareCreateAggregateDevice")
+            }
+            let fallbackConfig: [String: Any] = [
+                kAudioAggregateDeviceNameKey: "Hearsay Tap",
+                kAudioAggregateDeviceUIDKey: "com.tannervass.hearsay.tap.\(UUID().uuidString)",
+                kAudioAggregateDeviceMainSubDeviceKey: outputUID,
+                kAudioAggregateDeviceIsPrivateKey: true,
+                kAudioAggregateDeviceIsStackedKey: false,
+                kAudioAggregateDeviceTapAutoStartKey: true,
+                kAudioAggregateDeviceSubDeviceListKey: [[kAudioSubDeviceUIDKey: outputUID]],
+                kAudioAggregateDeviceTapListKey: [[
+                    kAudioSubTapDriftCompensationKey: true,
+                    kAudioSubTapUIDKey: description.uuid.uuidString,
+                ]],
+            ]
+            try check(AudioHardwareCreateAggregateDevice(fallbackConfig as CFDictionary, &agg), "AudioHardwareCreateAggregateDevice")
+            usesHardwareSubdevice = true
+            skip = (try? CA.array(output, kAudioDevicePropertyStreams, scope: kAudioObjectPropertyScopeInput, of: AudioObjectID.self).count) ?? 0
+            outputDesc = outputUID
+        }
         aggregateID = agg
 
         if writer == nil {
@@ -166,8 +197,8 @@ final class SystemTapCapture {
             log.info("System file format \(tapFormat.sampleRate) Hz x \(tapFormat.channelCount), interleaved \(tapFormat.isInterleaved)")
         }
         let rate = (try? CA.get(agg, kAudioDevicePropertyNominalSampleRate, initial: Float64(0))) ?? 0
-        builtRate = (try? CA.get(output, kAudioDevicePropertyNominalSampleRate, initial: Float64(0))) ?? 0
-        log.info("Tap format \(tapFormat.sampleRate) Hz x \(tapFormat.channelCount); aggregate \(rate) Hz, output \(builtRate) Hz")
+        builtRate = output.flatMap { try? CA.get($0, kAudioDevicePropertyNominalSampleRate, initial: Float64(0)) } ?? 0
+        log.info("Tap format \(tapFormat.sampleRate) Hz x \(tapFormat.channelCount); aggregate \(rate) Hz, output \(builtRate) Hz (\(outputDesc))")
         if rate > 0, rate != tapFormat.sampleRate {
             log.error("Tap format \(tapFormat.sampleRate) Hz differs from the aggregate's \(rate) Hz; buffers may be mislabelled")
         }
@@ -183,10 +214,6 @@ final class SystemTapCapture {
         let onBuffer = self.onBuffer
         let onPCM = self.onPCM
         let gate = self.gate
-        // The aggregate's input buffer list holds the output device's own input streams first, then
-        // the tap. On an interface with inputs (a MOTU M4: one 4-channel buffer ahead of the tap's
-        // stereo one) the whole list is not a stereo buffer, so pick the tap's by position.
-        let skip = (try? CA.array(output, kAudioDevicePropertyStreams, scope: kAudioObjectPropertyScopeInput, of: AudioObjectID.self).count) ?? 0
         let tapChannels = UInt32(tapFormat.channelCount)
         var proc: AudioDeviceIOProcID?
         let lateTicks = UInt64(0.1 / HostClock.seconds(1_000_000) * 1_000_000)
@@ -225,7 +252,7 @@ final class SystemTapCapture {
         procID = proc
         try check(AudioDeviceStart(aggregateID, procID), "AudioDeviceStart")
         isRunning = true
-        log.info("Tap running on output \(outputUID); \(skip) input stream(s) ahead of the tap")
+        log.info("Tap running (\(outputDesc)); \(skip) input stream(s) ahead of the tap")
     }
 
     private func teardown() {
