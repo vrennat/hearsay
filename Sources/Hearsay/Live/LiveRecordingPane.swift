@@ -56,11 +56,23 @@ struct LiveRecordingPane: View {
                             } else {
                                 SpeakerNameField(model: model, id: s.id, focus: $focused)
                             }
-                            if !LiveLineBuilder.isUncertain(s.id), model.names[s.id] == nil, let h = model.hints[s.id] {
-                                Button("Sounds like \(h.name)") { model.rename(s.id, to: h.name) }
-                                    .buttonStyle(.plain).font(.caption).foregroundStyle(.secondary)
-                                    .help("“\(h.quote)”. Click to use this name.")
-                                    .accessibilityLabel("Suggestion: sounds like \(h.name). Use it")
+                            if !LiveLineBuilder.isUncertain(s.id), model.names[s.id] == nil {
+                                if let guessed = model.inferredNames[s.id] {
+                                    HStack(spacing: 6) {
+                                        Label("Voice: \(guessed)", systemImage: "waveform.badge.person.crop")
+                                            .font(.caption).foregroundStyle(.secondary).lineLimit(1)
+                                        Spacer(minLength: 4)
+                                        Button("Confirm", systemImage: "checkmark") { model.rename(s.id, to: guessed) }
+                                            .controlSize(.small)
+                                            .help("Confirm \(guessed) for this live voice.")
+                                            .accessibilityLabel("Confirm recognised voice \(guessed)")
+                                    }
+                                } else if let h = model.hints[s.id] {
+                                    Button("Sounds like \(h.name)") { model.rename(s.id, to: h.name) }
+                                        .buttonStyle(.plain).font(.caption).foregroundStyle(.secondary)
+                                        .help("“\(h.quote)”. Click to use this name.")
+                                        .accessibilityLabel("Suggestion: sounds like \(h.name). Use it")
+                                }
                             }
                         }
                         Spacer(minLength: 4)

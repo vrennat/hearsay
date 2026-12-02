@@ -5,13 +5,19 @@ public struct LiveTranscript: Codable, Sendable, Equatable {
     public var updatedAt: Date
     /// Live speaker id (stream plus diarizer slot, e.g. `mic-1`) to typed name.
     public var speakerNames: [String: String]
+    /// Provisional voiceprint / known-voice matches surfaced live; never treated as confirmed typed names.
+    public var inferredNames: [String: String]
     public var lines: [LiveLine]
 
-    public init(updatedAt: Date, speakerNames: [String: String] = [:], lines: [LiveLine] = []) {
-        self.updatedAt = updatedAt; self.speakerNames = speakerNames; self.lines = lines
+    public init(updatedAt: Date, speakerNames: [String: String] = [:],
+                inferredNames: [String: String] = [:], lines: [LiveLine] = []) {
+        self.updatedAt = updatedAt
+        self.speakerNames = speakerNames
+        self.inferredNames = inferredNames
+        self.lines = lines
     }
 
-    enum CodingKeys: String, CodingKey { case updatedAt, speakerNames, lines, names, spans }
+    enum CodingKeys: String, CodingKey { case updatedAt, speakerNames, inferredNames, lines, names, spans }
 
     /// The old app's shape: `names: [{name, voice: {slot, stream}}]` and `spans: [{start, end, voice}]`,
     /// no text, 0-based slots. Read into the same ids (`sys-1` is old slot 0) so `LiveNameMapper` can
@@ -24,6 +30,7 @@ public struct LiveTranscript: Codable, Sendable, Equatable {
         let c = try decoder.container(keyedBy: CodingKeys.self)
         updatedAt = try c.decodeIfPresent(Date.self, forKey: .updatedAt) ?? Date(timeIntervalSince1970: 0)
         speakerNames = try c.decodeIfPresent([String: String].self, forKey: .speakerNames) ?? [:]
+        inferredNames = try c.decodeIfPresent([String: String].self, forKey: .inferredNames) ?? [:]
         lines = try c.decodeIfPresent([LiveLine].self, forKey: .lines) ?? []
         if speakerNames.isEmpty, let old = try? c.decodeIfPresent([OldName].self, forKey: .names) {
             for n in old where !n.name.trimmingCharacters(in: .whitespaces).isEmpty { speakerNames[n.voice.id] = n.name }
@@ -37,6 +44,7 @@ public struct LiveTranscript: Codable, Sendable, Equatable {
         var c = encoder.container(keyedBy: CodingKeys.self)
         try c.encode(updatedAt, forKey: .updatedAt)
         try c.encode(speakerNames, forKey: .speakerNames)
+        if !inferredNames.isEmpty { try c.encode(inferredNames, forKey: .inferredNames) }
         try c.encode(lines, forKey: .lines)
     }
 }

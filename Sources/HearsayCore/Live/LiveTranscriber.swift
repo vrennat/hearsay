@@ -13,6 +13,7 @@ import Foundation
 public actor LiveTranscriber {
     public static let shared = LiveTranscriber()
     public static let saveInterval: TimeInterval = 2
+    public static let uiInterval: TimeInterval = 0.35
     private static let log = HearsayCore.logger("live")
     static let sampleRate = 16_000.0
     static let frameSamples = Int(sampleRate * Loudness.frameSeconds)  // 160
@@ -21,14 +22,19 @@ public actor LiveTranscriber {
 
     final class Engines {
         let asr: StreamingUnifiedAsrManager
-        let diarizer: LSEENDDiarizer
-        init(asr: StreamingUnifiedAsrManager, diarizer: LSEENDDiarizer) { self.asr = asr; self.diarizer = diarizer }
+        let diarizer: LiveStreamDiarizer.Runner
+        let clusterer: LiveVoiceClusterer
+        init(asr: StreamingUnifiedAsrManager, diarizer: LiveStreamDiarizer.Runner, clusterer: LiveVoiceClusterer = LiveVoiceClusterer()) {
+            self.asr = asr; self.diarizer = diarizer; self.clusterer = clusterer
+        }
     }
 
     struct StreamState {
         /// Meeting time of the first sample fed; later buffers are placed relative to it.
         var origin: Double?
         var samplesFed = 0
+        var lastClusteredSample = 0
+        var samples: [Float] = []
         var words: [Word] = []
         var segments: [LiveLineBuilder.Segment] = []
         /// 10 ms dBFS curve from `origin`.
@@ -39,6 +45,7 @@ public actor LiveTranscriber {
 
     private var engines: [StreamKind: Engines] = [:]
     private var loading: [StreamKind: Task<Engines, Error>] = [:]
+    private let turnEmbedder = PLDASpanEmbedder()
     private var streams: [StreamKind: StreamState] = [:]
     private var echo = LiveEchoTracker()
     private let echoMatcher: LiveEchoMatcher
@@ -46,17 +53,22 @@ public actor LiveTranscriber {
 
     private var meetingID: String?
     private var store: MeetingStore?
+    private var glossary = Glossary(entries: [])
     private var speakerNames: [String: String] = [:]
+    private var inferredNames: [String: String] = [:]
+    private var autoName = LiveAutoNameContext()
     private var lastDiagnostic: Date?
     private var lastSave: Date?
+    private var lastUIEmit: Date?
     private var dirty = false
     private var onLines: (@Sendable ([LiveLine]) -> Void)?
+    private var onInferredNames: (@Sendable ([String: String]) -> Void)?
 
-    /// LS-EEND model per stream: `ami` (meeting rooms), `callhome` (telephone), `dihard2`, `dihard3`.
-    /// The call uses dihard3: on synthetic Zoom-like call tracks (Opus 20-24 kbps) it found 3 of 4
-    /// voices where ami found 2 (similar voices, reverb, noise), split 4 distinct voices 62/32/32 s
-    /// where ami gave 62/61/3, and matched ami on two voices. The room keeps ami (meeting-room audio).
-    public var diarizerVariant: [StreamKind: String] = [.system: "dihard3"]
+    /// Streaming diarizer per stream (`sortformer`, `sortformer-efficient`, `nemotron-fast32`, `nemotron-low`,
+    /// or LS-EEND `dihard3`/`ami`/`callhome`/`dihard2`), layered with `LiveVoiceClusterer` (`CAM++ v2` turn
+    /// embeddings) so sequential non-overlapping speakers and >4-person calls separate cleanly live.
+    public var diarizerVariant: [StreamKind: String] = [.mic: "sortformer", .system: "sortformer"]
+    public var enableVoiceClustering = true
 
     public init(echoMatcher: @escaping LiveEchoMatcher = LiveEcho.match,
                 now: @escaping @Sendable () -> Date = { Date() }) {
@@ -66,22 +78,33 @@ public actor LiveTranscriber {
 
     public func setDiarizerVariant(_ name: String, for kind: StreamKind) { diarizerVariant[kind] = name }
 
-    static func variant(_ name: String?) -> ModelNames.LSEEND.Variant {
-        switch name { case "callhome": .callhome; case "dihard2": .dihard2; case "dihard3": .dihard3; default: .ami }
-    }
-
     // MARK: Session
 
     /// Starts a new live transcript for `meetingID` in `store` (nil store: nothing is written).
     /// Keeps loaded engines, clears everything else.
-    public func begin(meetingID: String?, store: MeetingStore?, onLines: (@Sendable ([LiveLine]) -> Void)? = nil) async {
+    public func begin(meetingID: String?, store: MeetingStore?,
+                      autoName: LiveAutoNameContext = .init(),
+                      onLines: (@Sendable ([LiveLine]) -> Void)? = nil,
+                      onInferredNames: (@Sendable ([String: String]) -> Void)? = nil) async {
         for e in engines.values {
             try? await e.asr.reset()
             e.diarizer.reset()
+            e.clusterer.reset()
         }
-        self.meetingID = meetingID; self.store = store; self.onLines = onLines
-        streams = [:]; echo = LiveEchoTracker(); speakerNames = [:]
-        lastDiagnostic = nil; lastSave = nil; dirty = false
+        self.meetingID = meetingID; self.store = store; self.autoName = autoName
+        self.glossary = store.map { Glossary.load(root: $0.root) } ?? Glossary(entries: [])
+        self.onLines = onLines; self.onInferredNames = onInferredNames
+        streams = [:]; echo = LiveEchoTracker(); speakerNames = [:]; inferredNames = [:]
+        lastDiagnostic = nil; lastSave = nil; lastUIEmit = nil; dirty = false
+    }
+
+    /// Releases loaded streaming ASR, Sortformer, and PLDA models when Hearsay is idle.
+    public func unload() async {
+        for t in loading.values { t.cancel() }
+        loading.removeAll()
+        engines.removeAll()
+        await turnEmbedder.unload()
+        Self.log.info("Live engines unloaded")
     }
 
     /// Loads both streams' engines now instead of on the first buffer.
@@ -118,12 +141,36 @@ public actor LiveTranscriber {
         try await e.asr.processBufferedAudio()
         Self.appendTokens(await e.asr.consumeTokenTimings(), origin: origin, to: &st.words)
 
-        // LS-EEND has no lock; every call to it runs inside this actor, which serializes them.
-        try e.diarizer.addAudio(input, sourceSampleRate: Self.sampleRate)
-        _ = try e.diarizer.process()
-        st.segments = Self.segments(e.diarizer, origin: origin)
-
+        // Streaming diarizer + online PLDA turn sub-clustering run inside this actor.
+        st.samples += input
         st.samplesFed += input.count
+        try e.diarizer.addAndProcess(input)
+        let rawSegments = e.diarizer.segments(origin: origin)
+        if enableVoiceClustering {
+            if st.samples.count - st.lastClusteredSample >= Int(Self.sampleRate * 2.0) {
+                let settled = max(0, st.samples.count - Int(Self.sampleRate * 1.0))
+                st.segments = await e.clusterer.refine(
+                    rawSegments: rawSegments,
+                    streamSamples: st.samples,
+                    origin: origin,
+                    settledBeforeSample: settled,
+                    stream: stream,
+                    embedder: turnEmbedder
+                )
+                st.lastClusteredSample = st.samples.count
+                refreshInferredNames()
+            } else {
+                st.segments = e.clusterer.project(
+                    rawSegments: rawSegments,
+                    streamSamples: st.samples,
+                    origin: origin,
+                    stream: stream
+                )
+            }
+        } else {
+            st.segments = rawSegments
+        }
+
         streams[stream] = st
         applyEcho()
         dirty = true
@@ -137,10 +184,24 @@ public actor LiveTranscriber {
             guard var st = streams[kind], let origin = st.origin else { continue }
             _ = try await e.asr.finish()
             Self.appendTokens(await e.asr.consumeTokenTimings(), origin: origin, to: &st.words)
-            _ = try? e.diarizer.finalizeSession()
-            st.segments = Self.segments(e.diarizer, origin: origin)
+            try? e.diarizer.finalizeSession()
+            let rawSegments = e.diarizer.segments(origin: origin)
+            if enableVoiceClustering {
+                st.segments = await e.clusterer.refine(
+                    rawSegments: rawSegments,
+                    streamSamples: st.samples,
+                    origin: origin,
+                    settledBeforeSample: st.samples.count,
+                    stream: kind,
+                    embedder: turnEmbedder
+                )
+            } else {
+                st.segments = rawSegments
+            }
+            st.samples = []
             streams[kind] = st
         }
+        refreshInferredNames()
         dirty = true
         try save()
         return snapshot()
@@ -153,11 +214,24 @@ public actor LiveTranscriber {
         guard !LiveLineBuilder.isUncertain(id) else { return }
         let trimmed = name?.trimmingCharacters(in: .whitespacesAndNewlines) ?? ""
         speakerNames[id] = trimmed.isEmpty ? nil : trimmed
+        refreshInferredNames()
         dirty = true
         try save()
     }
 
     public var names: [String: String] { speakerNames }
+
+    private func refreshInferredNames() {
+        guard !autoName.isEmpty else {
+            inferredNames = [:]
+            return
+        }
+        var clusters: [StreamKind: [(outputSlot: Int, totalSeconds: Double, rho: [Float])]] = [:]
+        for (kind, e) in engines {
+            clusters[kind] = e.clusterer.activeClusterRhos(stream: kind)
+        }
+        inferredNames = KnownVoices.matchLive(clusters: clusters, typedNames: speakerNames, context: autoName)
+    }
 
     // MARK: Output
 
@@ -165,33 +239,51 @@ public actor LiveTranscriber {
         var lines: [LiveLine] = []
         let kept = echoFiltered()
         for (kind, st) in streams {
-            lines += LiveLineBuilder.lines(stream: kind, words: kept[kind] ?? [], segments: st.segments)
+            var built = LiveLineBuilder.lines(stream: kind, words: kept[kind] ?? [], segments: st.segments)
+            if !glossary.entries.isEmpty {
+                for i in built.indices { built[i].text = glossary.apply(built[i].text) }
+            }
+            lines += built
         }
         lines.sort { $0.start != $1.start ? $0.start < $1.start : $0.speaker < $1.speaker }
-        return LiveTranscript(updatedAt: now(), speakerNames: speakerNames, lines: lines)
+        return LiveTranscript(updatedAt: now(), speakerNames: speakerNames, inferredNames: inferredNames, lines: lines)
     }
 
     /// Live speakers seen so far (ids sorted), for the Live window's rename list.
     public func speakers() -> [String] { Array(Set(snapshot().lines.map(\.speaker))).sorted() }
 
     private func saveIfDue() throws {
-        if let last = lastSave, now().timeIntervalSince(last) < Self.saveInterval { return }
-        try save()
+        guard dirty else { return }
+        let t = now()
+        let saveDue = lastSave.map { t.timeIntervalSince($0) >= Self.saveInterval } ?? true
+        if saveDue {
+            try save()
+            return
+        }
+        let uiDue = lastUIEmit.map { t.timeIntervalSince($0) >= Self.uiInterval } ?? true
+        if uiDue, onLines != nil || onInferredNames != nil {
+            let snap = snapshot()
+            onInferredNames?(snap.inferredNames)
+            onLines?(snap.lines)
+            lastUIEmit = t
+        }
     }
 
     private func save() throws {
         guard dirty else { return }
+        let t = now()
         let live = snapshot()
-        if lastDiagnostic == nil || now().timeIntervalSince(lastDiagnostic!) >= 30 {
+        if lastDiagnostic == nil || t.timeIntervalSince(lastDiagnostic!) >= 30 {
             let kept = echoFiltered()
             for (kind, state) in streams {
                 HSLog("live-assignment").info("stream=\(kind.rawValue) " + LiveLineBuilder.diagnostics(words: kept[kind] ?? [], segments: state.segments))
             }
-            lastDiagnostic = now()
+            lastDiagnostic = t
         }
+        onInferredNames?(live.inferredNames)
         onLines?(live.lines)
         if let store, let meetingID { try store.saveLive(live, id: meetingID) }
-        lastSave = now(); dirty = false
+        lastSave = t; lastUIEmit = t; dirty = false
     }
 
     // MARK: Echo
@@ -228,23 +320,14 @@ public actor LiveTranscriber {
     private func engine(_ kind: StreamKind) async throws -> Engines {
         if let e = engines[kind] { return e }
         if let t = loading[kind] { return try await t.value }
+        let requestedVariant = diarizerVariant[kind]
         let t = Task { () throws -> Engines in
             let start = Date()
             // 1120 ms tier: per FluidAudio's doc, lower latency and better WER than the 2080 ms default.
             let asr = StreamingUnifiedAsrManager(config: UnifiedConfig(leftFrames: 70, chunkFrames: 7, rightFrames: 7))
             try await asr.loadModels()
-            let diarizer = LSEENDDiarizer()
-            var v = Self.variant(await self.diarizerVariant[kind])
-            do {
-                try await diarizer.initialize(variant: v, stepSize: .step100ms, computeUnits: .cpuOnly)
-            } catch where v != .ami {
-                // A model that fails to download must not cost the live transcript: fall back to ami,
-                // which earlier releases already downloaded, instead of retrying on every chunk.
-                HSLog("live").error("Live diarizer \(v) for \(kind.rawValue) failed (\(error)); using ami")
-                v = .ami
-                try await diarizer.initialize(variant: v, stepSize: .step100ms, computeUnits: .cpuOnly)
-            }
-            HSLog("live").info("Live diarizer for \(kind.rawValue): LS-EEND \(v)")
+            let diarizer = try await LiveStreamDiarizer.load(variant: requestedVariant)
+            HSLog("live").info("Live diarizer for \(kind.rawValue): \(diarizer.name)")
             Self.log.info("Live engines for \(kind.rawValue, privacy: .public) loaded in \(Date().timeIntervalSince(start))s")
             return Engines(asr: asr, diarizer: diarizer)
         }
@@ -262,14 +345,6 @@ public actor LiveTranscriber {
 
     static func appendTokens(_ timings: [TokenTiming], origin: Double, to words: inout [Word]) {
         LiveLineBuilder.appendTokens(timings.map { ($0.token, origin + $0.startTime, origin + $0.endTime) }, to: &words)
-    }
-
-    static func segments(_ d: LSEENDDiarizer, origin: Double) -> [LiveLineBuilder.Segment] {
-        d.timeline.speakers.values.flatMap { sp in
-            (sp.finalizedSegments + sp.tentativeSegments).map {
-                LiveLineBuilder.Segment(slot: $0.speakerIndex, start: origin + Double($0.startTime), end: origin + Double($0.endTime))
-            }
-        }
     }
 
     static func pcmBuffer(_ samples: [Float]) -> AVAudioPCMBuffer {

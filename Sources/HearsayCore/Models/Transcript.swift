@@ -43,13 +43,16 @@ public struct Speaker: Codable, Sendable, Equatable {
     public var talkSeconds: Double
     /// CAM++ voice embedding, when computed.
     public var voice: [Float]?
+    /// 128-d channel-whitened PLDA `rho` features, used for codec-robust call & live voice matching.
+    public var pldaRho: [Float]?
 
-    public init(id: String, stream: StreamKind, defaultLabel: String, talkSeconds: Double, voice: [Float]? = nil) {
+    public init(id: String, stream: StreamKind, defaultLabel: String, talkSeconds: Double,
+                voice: [Float]? = nil, pldaRho: [Float]? = nil) {
         self.id = id; self.stream = stream; self.defaultLabel = defaultLabel
-        self.talkSeconds = talkSeconds; self.voice = voice
+        self.talkSeconds = talkSeconds; self.voice = voice; self.pldaRho = pldaRho
     }
 
-    enum CodingKeys: String, CodingKey { case id, stream, defaultLabel, talkSeconds, voice }
+    enum CodingKeys: String, CodingKey { case id, stream, defaultLabel, talkSeconds, voice, pldaRho }
 
     public init(from decoder: Decoder) throws {
         let c = try decoder.container(keyedBy: CodingKeys.self)
@@ -58,6 +61,7 @@ public struct Speaker: Codable, Sendable, Equatable {
         defaultLabel = try c.decodeIfPresent(String.self, forKey: .defaultLabel) ?? id
         talkSeconds = try c.decodeIfPresent(Double.self, forKey: .talkSeconds) ?? 0
         voice = try c.decodeIfPresent([Float].self, forKey: .voice)
+        pldaRho = try c.decodeIfPresent([Float].self, forKey: .pldaRho)
     }
 }
 

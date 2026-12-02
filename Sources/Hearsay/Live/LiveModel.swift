@@ -19,6 +19,7 @@ final class LiveModel {
     private(set) var lines: [LiveLine] = []
     private(set) var speakers: [Speaker] = []
     private(set) var names: [String: String] = [:]
+    private(set) var inferredNames: [String: String] = [:]
     private(set) var hints: [String: NameHints.Hint] = [:]
     private(set) var isRecording = false
     private var candidates: Set<String> = []
@@ -28,10 +29,19 @@ final class LiveModel {
 
     func begin(meeting: Meeting, store: MeetingStore) {
         meetingID = meeting.id
-        lines = []; speakers = []; names = [:]; hints = [:]; drafts = [:]
+        lines = []; speakers = []; names = [:]; inferredNames = [:]; hints = [:]; drafts = [:]
         isRecording = true
         // Attendees plus every name typed in any meeting; computed once (it reads every folder).
         candidates = NameHints.candidates(for: meeting, store: store)
+    }
+
+    func addCandidates(_ extra: [String]) {
+        guard !extra.isEmpty else { return }
+        candidates.formUnion(NameHints.candidates(attendees: extra, typedNames: []))
+    }
+
+    func updateInferredNames(_ new: [String: String]) {
+        inferredNames = new
     }
 
     /// Commits unsaved drafts, then marks the meeting over. Called before the live engines flush.
@@ -53,7 +63,9 @@ final class LiveModel {
                            uniquingKeysWith: { a, _ in a })
     }
 
-    func label(_ id: String) -> String { names[id] ?? Self.defaultLabel(id) }
+    func label(_ id: String) -> String { names[id] ?? inferredNames[id] ?? Self.defaultLabel(id) }
+
+    func isInferred(_ id: String) -> Bool { names[id] == nil && inferredNames[id] != nil }
 
     func rename(_ id: String, to name: String) {
         // After Stop the live engines belong to the finished (then the next) meeting.

@@ -1,3 +1,4 @@
+import FluidAudio
 import Foundation
 
 /// Loaded models, reused across meetings. Each is its own actor and loads lazily on first use.
@@ -11,11 +12,24 @@ public struct PipelineEngines: Sendable {
     /// The call track's diarizer, tuned (`SpeakerDiarizer.callTuning`).
     public let callDiarizer: SpeakerDiarizer
     public let embedder: VoiceEmbedder
+    public let pldaEmbedder: PLDASpanEmbedder
 
     public init(transcriber: ParakeetTranscriber = ParakeetTranscriber(), diarizer: SpeakerDiarizer = SpeakerDiarizer(),
                 callDiarizer: SpeakerDiarizer = SpeakerDiarizer(tuning: SpeakerDiarizer.callTuning),
-                embedder: VoiceEmbedder = VoiceEmbedder()) {
-        self.transcriber = transcriber; self.diarizer = diarizer; self.callDiarizer = callDiarizer; self.embedder = embedder
+                embedder: VoiceEmbedder = VoiceEmbedder(),
+                pldaEmbedder: PLDASpanEmbedder = PLDASpanEmbedder()) {
+        self.transcriber = transcriber; self.diarizer = diarizer; self.callDiarizer = callDiarizer
+        self.embedder = embedder; self.pldaEmbedder = pldaEmbedder
+    }
+
+    /// Frees loaded CoreML models across batch transcription, offline diarization, and embeddings when idle.
+    public func unloadAll() async {
+        await transcriber.unload()
+        await diarizer.unload()
+        await callDiarizer.unload()
+        await embedder.unload()
+        await pldaEmbedder.unload()
+        await VocabBooster.shared.unload()
     }
 }
 
@@ -112,11 +126,19 @@ public enum ProcessPipeline {
         do {
             let tracks = try Track.load(meeting, store: store)
             guard !tracks.isEmpty else { throw NothingUsable.noAudio }
-            let heard = heardStreams((try? store.loadLive(id)) ?? nil)
-            var transcript = try await transcribe(meeting.id, tracks: tracks, engines: options.engines, heard: heard)
+            let live = (try? store.loadLive(id)) ?? nil
+            let heard = heardStreams(live)
+            let glossary = Glossary.load(root: store.root)
+            let extraVocabNames = Array(
+                NameHints.candidates(for: meeting, store: store)
+                    .union(live?.speakerNames.values.map { $0 } ?? [])
+            )
+            let vocab = VocabBooster.context(glossary: glossary, extraNames: extraVocabNames)
+            var transcript = try await transcribe(meeting.id, tracks: tracks, engines: options.engines, heard: heard, vocabulary: vocab)
             guard !transcript.utterances.isEmpty else { throw NothingUsable.noSpeech }
-            transcript = Glossary.load(root: store.root).apply(to: transcript)
-            try await SpeakerIdentity.embed(&transcript, tracks: tracks, embedder: options.engines.embedder)
+            transcript = glossary.apply(to: transcript)
+            try await SpeakerIdentity.embed(&transcript, tracks: tracks, embedder: options.engines.embedder,
+                                            pldaEmbedder: options.engines.pldaEmbedder)
             SpeakerIdentity.name(&transcript, meeting: &meeting, store: store, userName: options.userName)
             if meeting.endedAt == nil, let longest = tracks.map({ $0.startOffset + $0.duration }).max() {
                 meeting.endedAt = meeting.startedAt.addingTimeInterval(longest)
@@ -161,7 +183,13 @@ public enum ProcessPipeline {
         Set((live?.lines ?? []).filter { !$0.text.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty }.map(\.stream))
     }
 
-    static func transcribe(_ id: String, tracks: [Track], engines: PipelineEngines, heard: Set<StreamKind> = []) async throws -> Transcript {
+    static func transcribe(
+        _ id: String,
+        tracks: [Track],
+        engines: PipelineEngines,
+        heard: Set<StreamKind> = [],
+        vocabulary: CustomVocabularyContext? = nil
+    ) async throws -> Transcript {
         var words: [StreamKind: [Word]] = [:]
         var curves: [StreamKind: [Float]] = [:]
         for t in tracks {
@@ -174,7 +202,7 @@ public enum ProcessPipeline {
                 log.info("\(id, privacy: .public): \(t.kind.rawValue, privacy: .public) has \(Loudness.loudSeconds(own, above: line))s above \(line) dBFS of \(need)s needed; not transcribed")
                 continue
             }
-            let r = try await engines.transcriber.transcribe(t.samples)
+            let r = try await engines.transcriber.transcribe(t.samples, vocabulary: vocabulary)
             words[t.kind] = r.words.map { tidy(Word(text: $0.text, start: $0.start + t.startOffset, end: $0.end + t.startOffset)) }
         }
 
@@ -190,18 +218,26 @@ public enum ProcessPipeline {
         for t in tracks {
             guard let w = words[t.kind], !w.isEmpty else { continue }
             var segments: [DiarSegment] = []
+            var speakerEmbeddings: [String: [Float]] = [:]
             do {
                 let diarizer = t.kind == .system ? engines.callDiarizer : engines.diarizer
-                segments = try await diarizer.diarize(t.samples)
-                    .map { DiarSegment(slot: $0.slot, start: $0.start + t.startOffset, end: $0.end + t.startOffset) }
+                let out = try await diarizer.diarizeWithEmbeddings(t.samples)
+                segments = out.segments.map { DiarSegment(slot: $0.slot, start: $0.start + t.startOffset, end: $0.end + t.startOffset) }
+                speakerEmbeddings = out.speakerEmbeddings
             } catch {
                 // One voice is a better transcript than none. In the file log too: this is the first
                 // thing to check when a call comes out as one speaker.
                 HSLog("diarizer").error("\(id): diarizing \(t.kind.rawValue) failed, one speaker: \(error)")
             }
-            // The tuned call diarizer splits shared feeds but also scatters fragments (36 voices on a
-            // 4-person call, all but 4-5 under 5%): fold every call voice under 5% of the call's words.
-            let built = Attribution.build(words: w, segments: segments, stream: t.kind, foldShare: t.kind == .system ? Attribution.callFoldShare : nil)
+            // The tuned call diarizer splits shared feeds but also scatters fragments: fold call voices
+            // under 5% unless their WeSpeaker embedding shows a genuinely distinct minor participant.
+            let built = Attribution.build(
+                words: w,
+                segments: segments,
+                stream: t.kind,
+                foldShare: t.kind == .system ? Attribution.callFoldShare : nil,
+                speakerEmbeddings: speakerEmbeddings
+            )
             HSLog("diarizer").info("\(id): \(t.kind.rawValue) \(Int(Double(t.samples.count) / AudioLoader.sampleRate)) s, \(segments.count) segments, \(Set(segments.map(\.slot)).count) diarizer voices, \(built.speakers.count) speakers after folding")
             speakers += built.speakers
             utterances += built.utterances

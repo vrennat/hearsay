@@ -7,7 +7,17 @@ public enum LiveRenderer {
         for l in live.lines {
             let text = l.text.trimmingCharacters(in: .whitespacesAndNewlines)
             guard !text.isEmpty else { continue }
-            out += "[\(Format.clock(l.start))] **\(LiveLineBuilder.isUncertain(l.speaker) ? "Speaker uncertain" : (live.speakerNames[l.speaker] ?? l.speaker)):** \(text)\n\n"
+            let who: String
+            if LiveLineBuilder.isUncertain(l.speaker) {
+                who = "Speaker uncertain"
+            } else if let typed = live.speakerNames[l.speaker] {
+                who = typed
+            } else if let guessed = live.inferredNames[l.speaker] {
+                who = "\(guessed) (guessed)"
+            } else {
+                who = l.speaker
+            }
+            out += "[\(Format.clock(l.start))] **\(who):** \(text)\n\n"
         }
         return out
     }

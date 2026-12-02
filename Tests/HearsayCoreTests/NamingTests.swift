@@ -253,4 +253,107 @@ final class NamingTests: XCTestCase {
         try add("d", ["sys-1": "Ray"], inferred: ["sys-1"])
         XCTAssertEqual(try NameReview.confirm([.init(meetingID: "d", speaker: "sys-1")], name: "Priya", store: store), 0)
     }
+
+    // MARK: 0.2.0 PLDA voice matching & live pre-naming
+
+    func testPLDAVoiceprintAndKnownVoicesSeparateSharedCodecCallers() {
+        func rho(_ i: Int, cos c: Float = 1, toward j: Int = 90) -> [Float] {
+            var v = [Float](repeating: 0, count: 128)
+            v[i] = c; v[j] = (1 - c * c).squareRoot()
+            return v
+        }
+        // On a real Zoom call, two distinct male callers can share 0.78 raw CAM++ cosine while PLDA rho separates them.
+        let sharedCodecCamA = Self.vec(1, cos: 0.90, toward: 50)
+        let sharedCodecCamB = Self.vec(1, cos: 0.88, toward: 51)
+        let spMe = Speaker(id: "mic-1", stream: .mic, defaultLabel: "Room 1", talkSeconds: 120, voice: Self.axis(0), pldaRho: rho(0, cos: 0.72))
+        let spAlex = Speaker(id: "sys-1", stream: .system, defaultLabel: "Remote 1", talkSeconds: 180, voice: sharedCodecCamA, pldaRho: rho(1, cos: 0.78))
+        let spBen = Speaker(id: "sys-2", stream: .system, defaultLabel: "Remote 2", talkSeconds: 160, voice: sharedCodecCamB, pldaRho: rho(2, cos: 0.76))
+
+        let knownPLDA = twice([
+            KnownVoices.Sample(name: "Alex", stream: .system, voice: sharedCodecCamA, pldaRho: rho(1)),
+            KnownVoices.Sample(name: "Ben", stream: .system, voice: sharedCodecCamB, pldaRho: rho(2)),
+        ])
+        let out = Naming.name(.init(
+            speakers: [spMe, spAlex, spBen],
+            me: "Tanner",
+            voiceprintSamples: [],
+            voiceprintPldaSamples: [rho(0)],
+            knownVoices: knownPLDA
+        ))
+        XCTAssertEqual(out.names, ["mic-1": "Tanner", "sys-1": "Alex", "sys-2": "Ben"])
+        XCTAssertEqual(out.me, "mic-1")
+
+        // A 0.2.0 system speaker (pldaRho != nil) rejects a legacy CAM++-only system sample at ~0.79 cosine
+        // so un-backfilled Zoom vectors never false-match before `hearsay voices --apply`.
+        let legacyUnwhitenedOnly = twice([
+            KnownVoices.Sample(name: "WrongCaller", stream: .system, voice: Self.vec(1, cos: 0.88, toward: 52), pldaRho: nil),
+        ])
+        XCTAssertEqual(KnownVoices.match(speakers: [spAlex], samples: legacyUnwhitenedOnly, taken: []), [:])
+    }
+
+    func testLiveAutoNameMatchesConfirmedClustersAndNeverTreatsInferredAsConfirmed() throws {
+        func rho(_ i: Int, cos c: Float = 1, toward j: Int = 90) -> [Float] {
+            var v = [Float](repeating: 0, count: 128)
+            v[i] = c; v[j] = (1 - c * c).squareRoot()
+            return v
+        }
+        let ctx = LiveAutoNameContext(
+            myFirstName: "Tanner",
+            voiceprintPlda: [rho(0)],
+            knownSamples: twice([
+                KnownVoices.Sample(name: "Priya", stream: .system, voice: [], pldaRho: rho(1)),
+                KnownVoices.Sample(name: "Omar", stream: .system, voice: [], pldaRho: rho(2)),
+            ])
+        )
+        // Cluster under 6 s is not yet named, and a second similar cluster at 3 s still blocks an ambiguous early guess.
+        let earlyClusters: [StreamKind: [(outputSlot: Int, totalSeconds: Double, rho: [Float])]] = [
+            .mic: [(outputSlot: 0, totalSeconds: 4.5, rho: rho(0, cos: 0.85))],
+            .system: [
+                (outputSlot: 0, totalSeconds: 8.0, rho: rho(1, cos: 0.82)),
+                (outputSlot: 1, totalSeconds: 3.0, rho: rho(1, cos: 0.78)),
+            ],
+        ]
+        XCTAssertEqual(KnownVoices.matchLive(clusters: earlyClusters, typedNames: [:], context: ctx), [:])
+
+        // Once settled and unambiguous, both voiceprint and known call voices resolve into inferredNames.
+        let settledClusters: [StreamKind: [(outputSlot: Int, totalSeconds: Double, rho: [Float])]] = [
+            .mic: [(outputSlot: 0, totalSeconds: 9.0, rho: rho(0, cos: 0.85))],
+            .system: [
+                (outputSlot: 0, totalSeconds: 12.0, rho: rho(1, cos: 0.84)),
+                (outputSlot: 1, totalSeconds: 10.0, rho: rho(2, cos: 0.81)),
+            ],
+        ]
+        let inferred = KnownVoices.matchLive(clusters: settledClusters, typedNames: ["sys-2": "Custom Name"], context: ctx)
+        XCTAssertEqual(inferred, ["mic-1": "Tanner", "sys-1": "Priya"])
+
+        let live = LiveTranscript(
+            updatedAt: Date(timeIntervalSince1970: 1_700_000_000),
+            speakerNames: ["sys-2": "Custom Name"],
+            inferredNames: inferred,
+            lines: [
+                LiveLine(speaker: "sys-1", stream: .system, start: 0, end: 10, text: "Hello there."),
+                LiveLine(speaker: "sys-2", stream: .system, start: 10, end: 20, text: "Hi back."),
+            ]
+        )
+        let roundTripped = try JSONCoding.decoder().decode(LiveTranscript.self, from: try JSONCoding.encoder().encode(live))
+        XCTAssertEqual(roundTripped.inferredNames, ["mic-1": "Tanner", "sys-1": "Priya"])
+        let md = LiveRenderer.markdown(roundTripped)
+        XCTAssertTrue(md.contains("**Priya (guessed):** Hello there."))
+        XCTAssertTrue(md.contains("**Custom Name:** Hi back."))
+
+        // LiveNameMapper must ONLY carry human-typed speakerNames as confirmed, leaving unconfirmed live guesses out.
+        let finalTranscript = Transcript(
+            engine: "parakeet",
+            processedAt: Date(),
+            speakers: [
+                Speaker(id: "sys-1", stream: .system, defaultLabel: "Remote 1", talkSeconds: 10),
+                Speaker(id: "sys-2", stream: .system, defaultLabel: "Remote 2", talkSeconds: 10),
+            ],
+            utterances: [
+                Utterance(speaker: "sys-1", stream: .system, start: 0, end: 10, text: "Hello there."),
+                Utterance(speaker: "sys-2", stream: .system, start: 10, end: 20, text: "Hi back."),
+            ]
+        )
+        XCTAssertEqual(LiveNameMapper.map(live: roundTripped, transcript: finalTranscript), ["sys-2": "Custom Name"])
+    }
 }

@@ -14,15 +14,16 @@ public enum Naming {
         public var attendees: [String]
         public var title: String
         public var voiceprintSamples: [[Float]]
+        public var voiceprintPldaSamples: [[Float]]
         /// Named voices from other meetings (`KnownVoices.samples`), for everyone else.
         public var knownVoices: [KnownVoices.Sample]
 
         public init(speakers: [Speaker], existing: [String: String] = [:], live: [String: String] = [:], me: String?,
                     attendees: [String] = [], title: String = "", voiceprintSamples: [[Float]] = [],
-                    knownVoices: [KnownVoices.Sample] = []) {
+                    voiceprintPldaSamples: [[Float]] = [], knownVoices: [KnownVoices.Sample] = []) {
             self.speakers = speakers; self.existing = existing; self.live = live; self.me = me
             self.attendees = attendees; self.title = title; self.voiceprintSamples = voiceprintSamples
-            self.knownVoices = knownVoices
+            self.voiceprintPldaSamples = voiceprintPldaSamples; self.knownVoices = knownVoices
         }
     }
 
@@ -57,7 +58,13 @@ public enum Naming {
         var meID: String?
         if let myFirst {
             meID = input.speakers.first { s in s.stream == .mic && names[s.id].map { firstName($0).lowercased() } == myFirst.lowercased() }?.id
-            if meID == nil { meID = Voiceprint.match(speakers: input.speakers, samples: input.voiceprintSamples) }
+            if meID == nil {
+                meID = Voiceprint.match(
+                    speakers: input.speakers,
+                    samples: input.voiceprintSamples,
+                    pldaSamples: input.voiceprintPldaSamples
+                )
+            }
             let others = input.attendees.filter { firstName($0).lowercased() != myFirst.lowercased() }
             let oneOnOne = others.count == 1
             let mainMic = main.filter { $0.stream == .mic }
