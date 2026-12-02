@@ -35,17 +35,25 @@ public enum Attribution {
     /// other slot: the offline diarizer splits off a few seconds of one voice (a 4 s "Room 2" on a
     /// one-person mic track) far more often than someone speaks only one short phrase.
     public static let minSlotSeconds = 5.0
-    /// Call voices under this share of the call's words fold into a neighbour (see `SpeakerDiarizer.callTuning`).
+    /// Call voices under this share of the call's words fold into a neighbour unless acoustically distinct.
     public static let callFoldShare = 0.05
+    /// A brief speaker (`>= distinctVoiceMinSeconds`) whose embedding sits below this cosine to every kept
+    /// voice is preserved as a genuine minor participant rather than folded away under `callFoldShare`.
+    public static let distinctVoiceMinSeconds = 6.0
+    public static let distinctVoiceMaxCosine: Float = 0.52
+    /// Minimum embedding cosine to reassign a folded fragment by voice similarity instead of time proximity.
+    public static let acousticFoldMinCosine: Float = 0.50
 
-    /// `foldShare`: also fold any slot under this share of the stream's words (the call track).
+    /// `foldShare`: also fold any slot under this share of the stream's words (the call track), unless
+    /// `speakerEmbeddings` shows it is a distinct voice with at least `distinctVoiceMinSeconds` of speech.
     public static func build(words: [Word], segments: [DiarSegment], stream: StreamKind,
-                             foldShare: Double? = nil) -> (speakers: [Speaker], utterances: [Utterance]) {
+                             foldShare: Double? = nil,
+                             speakerEmbeddings: [String: [Float]] = [:]) -> (speakers: [Speaker], utterances: [Utterance]) {
         var slots = words.map { slot(for: $0, in: segments) }
         var wordTime: [String: Double] = [:]
         for (w, s) in zip(words, slots) { wordTime[s, default: 0] += w.end - w.start }
         let total = wordTime.values.reduce(0, +)
-        let tiny = Set(wordTime.filter {
+        var tiny = Set(wordTime.filter {
             $0.value < total * (foldShare ?? 0) || ($0.value < minSlotSeconds && $0.value < total * SpeakerSummary.mainShare)
         }.keys)
         // Only slots that already hold words can take a folded word: a slot with segments but no
@@ -57,9 +65,39 @@ public enum Attribution {
             var sum = 0.0
             for (slot, t) in wordTime.sorted(by: { $0.value > $1.value || ($0.value == $1.value && $0.key < $1.key) }) where sum < total * 0.8 { keepSlots.insert(slot); sum += t }
         }
+        // Rescue genuinely distinct minor voices (`>= 6 s` and low cosine to every kept voice) from the 5% fold axe.
+        if !speakerEmbeddings.isEmpty, !keepSlots.isEmpty {
+            for candidate in tiny.sorted() where (wordTime[candidate] ?? 0) >= distinctVoiceMinSeconds {
+                guard let emb = speakerEmbeddings[candidate] else { continue }
+                let maxSim = keepSlots.compactMap { keptSlot -> Float? in
+                    guard let keptEmb = speakerEmbeddings[keptSlot] else { return nil }
+                    return VoiceEmbedder.cosine(emb, keptEmb)
+                }.max()
+                if let maxSim, maxSim < distinctVoiceMaxCosine {
+                    keepSlots.insert(candidate)
+                    tiny.remove(candidate)
+                }
+            }
+        }
         let kept = segments.filter { keepSlots.contains($0.slot) }
         if !tiny.isEmpty, !kept.isEmpty {
-            slots = zip(words, slots).map { w, s in keepSlots.contains(s) ? s : slot(for: w, in: kept) }
+            // Map folded fragments to their acoustically closest kept speaker when embeddings agree, else nearest in time.
+            var acousticTarget: [String: String] = [:]
+            for s in tiny {
+                guard let emb = speakerEmbeddings[s] else { continue }
+                let best = keepSlots.compactMap { k -> (String, Float)? in
+                    guard let ke = speakerEmbeddings[k] else { return nil }
+                    return (k, VoiceEmbedder.cosine(emb, ke))
+                }.max { $0.1 < $1.1 || ($0.1 == $1.1 && $0.0 > $1.0) }
+                if let best, best.1 >= acousticFoldMinCosine {
+                    acousticTarget[s] = best.0
+                }
+            }
+            slots = zip(words, slots).map { w, s in
+                if keepSlots.contains(s) { return s }
+                if let target = acousticTarget[s] { return target }
+                return slot(for: w, in: kept)
+            }
             wordTime = [:]
             for (w, s) in zip(words, slots) { wordTime[s, default: 0] += w.end - w.start }
         }

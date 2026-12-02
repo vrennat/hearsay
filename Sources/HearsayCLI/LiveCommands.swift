@@ -82,14 +82,22 @@ struct LiveSim: AsyncParsableCommand {
     @Argument(help: "Mic stream audio file.") var audio: String
     @Option(help: "System stream audio file.") var second: String?
     @Option(help: "Playback speed (1 = real time, 0 = as fast as possible).") var speed: Double = 1
-    @Option(help: "LS-EEND model for the system stream: ami, callhome, dihard2, dihard3.") var variant: String?
+    @Option(help: "Diarizer for the system stream (e.g. nemotron-fast24, nemotron-low, sortformer, dihard3, ami).") var variant: String?
+    @Option(name: .customLong("mic-variant"), help: "Diarizer for the mic stream (e.g. sortformer, nemotron-fast24, ami).") var micVariant: String?
+    @Option(name: .customLong("max-seconds"), help: "Cap input length in seconds (for quick benchmarks).") var maxSeconds: Double?
+    @Flag(name: .customLong("stats-only"), help: "Print only content-free speaker & timing statistics, never transcript text.") var statsOnly = false
     @OptionGroup var root: RootOption
 
     mutating func run() async throws {
         let store = root.store
         try store.prepare()
-        let mic = try AudioLoader.loadMono16k(URL(fileURLWithPath: (audio as NSString).expandingTildeInPath))
-        let sys = try second.map { try AudioLoader.loadMono16k(URL(fileURLWithPath: ($0 as NSString).expandingTildeInPath)) }
+        var mic = try AudioLoader.loadMono16k(URL(fileURLWithPath: (audio as NSString).expandingTildeInPath))
+        var sys = try second.map { try AudioLoader.loadMono16k(URL(fileURLWithPath: ($0 as NSString).expandingTildeInPath)) }
+        if let maxSeconds, maxSeconds > 0 {
+            let cap = Int(maxSeconds * 16_000)
+            if mic.count > cap { mic = Array(mic.prefix(cap)) }
+            if let s = sys, s.count > cap { sys = Array(s.prefix(cap)) }
+        }
         let started = Date()
         let id = store.newMeetingID(startedAt: started, title: "live-sim")
         try FileManager.default.createDirectory(at: store.folder(id), withIntermediateDirectories: true)
@@ -97,19 +105,22 @@ struct LiveSim: AsyncParsableCommand {
 
         let live = LiveTranscriber()
         if let variant { await live.setDiarizerVariant(variant, for: .system) }
+        if let micVariant { await live.setDiarizerVariant(micVariant, for: .mic) }
         let loadStart = Date()
         try await live.preload()
         print(String(format: "engines ready in %.2fs", Date().timeIntervalSince(loadStart)))
         let printed = LockedCount()
+        let statsOnly = self.statsOnly
         let t0 = Date()
         await live.begin(meetingID: id, store: store) { lines in
+            guard !statsOnly else { return }
             let n = printed.advance(to: lines.count)
             // Print lines that are complete (not the last, which may still grow).
             for l in lines.prefix(max(0, lines.count - 1)).dropFirst(n) {
                 print(String(format: "[wall %5.1fs] %@ %5.1f-%5.1f %@", Date().timeIntervalSince(t0), l.speaker, l.start, l.end, l.text))
             }
         }
-        let chunk = 1_600  // 100 ms
+        let chunk = 8_000  // 500 ms (matches LiveFeed.chunkSeconds)
         var i = 0
         let total = max(mic.count, sys?.count ?? 0)
         while i < total {
@@ -124,7 +135,19 @@ struct LiveSim: AsyncParsableCommand {
         }
         let final = try await live.finish()
         print(String(format: "finished at wall %.1fs for %.1fs of audio; %d lines", Date().timeIntervalSince(t0), Double(total) / 16_000, final.lines.count))
-        for l in final.lines { print(String(format: "%@ %5.1f-%5.1f %@", l.speaker, l.start, l.end, l.text)) }
+        if statsOnly {
+            var secsBySpeaker: [String: Double] = [:]
+            var wordsBySpeaker: [String: Int] = [:]
+            for l in final.lines {
+                secsBySpeaker[l.speaker, default: 0] += max(0, l.end - l.start)
+                wordsBySpeaker[l.speaker, default: 0] += l.text.split(whereSeparator: \.isWhitespace).count
+            }
+            for spk in secsBySpeaker.keys.sorted() {
+                print(String(format: "  speaker=%@ seconds=%.1f words=%d", spk, secsBySpeaker[spk] ?? 0, wordsBySpeaker[spk] ?? 0))
+            }
+        } else {
+            for l in final.lines { print(String(format: "%@ %5.1f-%5.1f %@", l.speaker, l.start, l.end, l.text)) }
+        }
         print(store.folder(id).appendingPathComponent(MeetingStore.liveMarkdownFile).path)
     }
 }

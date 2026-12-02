@@ -12,7 +12,7 @@ let package = Package(
         .library(name: "HearsayCore", targets: ["HearsayCore"]),
     ],
     dependencies: [
-        .package(url: "https://github.com/FluidInference/FluidAudio", exact: "0.17.7", traits: []),  // no traits: skips the unused NemoTextProcessing binary
+        .package(url: "https://github.com/FluidInference/FluidAudio", exact: "0.18.5", traits: ["Diarizer"]),  // ASR/VAD + diarization; skips TTS and the 8 MB NemoTextProcessing binary
         .package(url: "https://github.com/apple/swift-argument-parser", exact: "1.8.2"),
         // Self-update (docs/RELEASING.md).
         .package(url: "https://github.com/sparkle-project/Sparkle", exact: "2.10.0"),

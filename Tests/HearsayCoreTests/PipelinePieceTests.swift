@@ -87,6 +87,43 @@ final class AttributionTests: XCTestCase {
         XCTAssertEqual(spans.count, 1)
         XCTAssertEqual(spans[0].0, 10); XCTAssertEqual(spans[0].1, 70)
     }
+
+    func testCallFoldPreservesAcousticallyDistinctMinorVoiceAndFoldsShardsByVoice() {
+        // A (100 s) and B (100 s) dominate; C (8 s = 3.8% < 5%) has a genuinely distinct voice;
+        // D (3 s = 1.4%, placed right after B) is an acoustic shard of A.
+        let segs = [
+            DiarSegment(slot: "A", start: 0, end: 100),
+            DiarSegment(slot: "B", start: 100, end: 200),
+            DiarSegment(slot: "D", start: 200, end: 203),
+            DiarSegment(slot: "C", start: 204, end: 214),
+        ]
+        var words = stride(from: 0.0, to: 100.0, by: 1.0).map { Word(text: "alpha", start: $0, end: $0 + 0.8) }
+        words += stride(from: 100.0, to: 200.0, by: 1.0).map { Word(text: "bravo", start: $0, end: $0 + 0.8) }
+        words += stride(from: 200.0, to: 203.0, by: 1.0).map { Word(text: "shard", start: $0, end: $0 + 0.8) }
+        words += stride(from: 204.0, to: 214.0, by: 1.0).map { Word(text: "cameo", start: $0, end: $0 + 0.8) }
+
+        let embeddings: [String: [Float]] = [
+            "A": [1, 0, 0, 0],
+            "B": [0, 1, 0, 0],
+            "C": [0, 0, 1, 0],            // cosine 0.0 to A and B (< 0.52) -> rescued as sys-3
+            "D": [0.96, 0.28, 0, 0],      // cosine 0.96 to A (>= 0.50) -> folds into A despite sitting next to B
+        ]
+        let (speakers, utts) = Attribution.build(
+            words: words,
+            segments: segs,
+            stream: .system,
+            foldShare: Attribution.callFoldShare,
+            speakerEmbeddings: embeddings
+        )
+        XCTAssertEqual(speakers.map(\.id), ["sys-1", "sys-2", "sys-3"])
+        // Shard words at 200..203 s mapped to A rather than temporally adjacent B:
+        let shardUtt = utts.first { $0.text.contains("shard") }
+        let alphaSpeaker = utts.first { $0.text.contains("alpha") }?.speaker
+        let cameoSpeaker = utts.first { $0.text.contains("cameo") }?.speaker
+        XCTAssertNotNil(shardUtt)
+        XCTAssertEqual(shardUtt?.speaker, alphaSpeaker)
+        XCTAssertEqual(cameoSpeaker, "sys-3")
+    }
 }
 
 final class LoudnessTests: XCTestCase {

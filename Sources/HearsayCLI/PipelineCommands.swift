@@ -76,6 +76,8 @@ struct DiarizeCommand: AsyncParsableCommand {
     @Option(help: "VBx iterations (default 20; 1 stays closest to the first clustering).") var vbxIterations: Int?
     @Option(help: "Shortest speech an embedding is taken from, seconds (default 1.0).") var minEmbeddingSeconds: Double?
     @Flag(help: "Take embeddings from overlapped speech too.") var includeOverlap = false
+    @Option(parsing: .upToNextOption, help: "Instead of offline VBx, stream through these live diarizer variants (e.g. nemotron-low nemotron-fast32 sortformer dihard3).") var live: [String] = []
+    @Flag(help: "Also compute pairwise CAM++ v2 cosine similarity across detected voices.") var cosines = false
     @OptionGroup var root: RootOption
 
     mutating func run() async throws {
@@ -85,17 +87,102 @@ struct DiarizeCommand: AsyncParsableCommand {
             throw ValidationError("No \(stream) audio in \(id)")
         }
         print("\(stream): \(Int(Double(track.samples.count) / AudioLoader.sampleRate)) s")
+        let camEmbedder = cosines ? VoiceEmbedder() : nil
+        let pldaEmbedder = live.contains(where: { $0.hasSuffix("+plda") || $0.hasSuffix("+cam") }) ? PLDASpanEmbedder() : nil
+        if !live.isEmpty {
+            let chunk = 8_000  // 500 ms chunks matching LiveFeed
+            for v in live {
+                let useClusterer = v.hasSuffix("+plda") || v.hasSuffix("+cam")
+                let baseVariant = v.hasSuffix("+plda") ? String(v.dropLast(5)) : (v.hasSuffix("+cam") ? String(v.dropLast(4)) : v)
+                let t0 = Date()
+                let runner = try await LiveStreamDiarizer.load(variant: baseVariant)
+                let clusterer = useClusterer ? LiveVoiceClusterer() : nil
+                var i = 0
+                while i < track.samples.count {
+                    let end = min(i + chunk, track.samples.count)
+                    try runner.addAndProcess(Array(track.samples[i..<end]))
+                    if let clusterer, let pldaEmbedder, (end / chunk) % 16 == 0 {
+                        _ = await clusterer.refine(
+                            rawSegments: runner.segments(origin: 0),
+                            streamSamples: track.samples,
+                            availableSamples: end,
+                            origin: 0,
+                            settledBeforeSample: max(0, end - 16_000),
+                            stream: kind,
+                            embedder: pldaEmbedder
+                        )
+                    }
+                    i = end
+                }
+                try runner.finalizeSession()
+                var segs = runner.segments(origin: 0)
+                if let clusterer, let pldaEmbedder {
+                    segs = await clusterer.refine(
+                        rawSegments: segs,
+                        streamSamples: track.samples,
+                        origin: 0,
+                        settledBeforeSample: track.samples.count,
+                        stream: kind,
+                        embedder: pldaEmbedder
+                    )
+                }
+                var talk: [Int: Double] = [:]
+                for s in segs { talk[s.slot, default: 0] += s.end - s.start }
+                let ranked = talk.sorted { $0.value > $1.value }
+                let voices = ranked.map { "S\($0.key):\(Int($0.value))s" }.joined(separator: " ")
+                let wall = String(format: "%.2fs", Date().timeIntervalSince(t0))
+                print("live \(runner.name)\(useClusterer ? "+plda" : "") (\(wall))\t\(talk.count) voices\t\(segs.count) segs\t\(voices)")
+                if let diag = clusterer?.clusterDiagnostics(), !diag.isEmpty {
+                    print("  plda llrs: " + diag)
+                }
+                if cosines, let camEmbedder, ranked.count >= 2 {
+                    try await Self.printCosines(ranked.prefix(6).map { "S\($0.key)" }, segments: segs.map { DiarSegment(slot: "S\($0.slot)", start: $0.start, end: $0.end) }, samples: track.samples, embedder: camEmbedder)
+                }
+            }
+            return
+        }
         for t in thresholds {
             var tuning = SpeakerDiarizer.Tuning()
-            tuning.threshold = t; tuning.minSpeakers = minSpeakers; tuning.fa = fa; tuning.fb = fb
-            tuning.vbxIterations = vbxIterations; tuning.minEmbeddingSeconds = minEmbeddingSeconds
-            tuning.includeOverlap = includeOverlap
+            if stream == "system" { tuning = SpeakerDiarizer.callTuning }
+            tuning.threshold = t
+            if let minSpeakers { tuning.minSpeakers = minSpeakers }
+            if let fa { tuning.fa = fa }
+            if let fb { tuning.fb = fb }
+            if let vbxIterations { tuning.vbxIterations = vbxIterations }
+            if let minEmbeddingSeconds { tuning.minEmbeddingSeconds = minEmbeddingSeconds }
+            if includeOverlap { tuning.includeOverlap = true }
             let segs = try await SpeakerDiarizer(tuning: tuning).diarize(track.samples)
             var talk: [String: Double] = [:]
             for s in segs { talk[s.slot, default: 0] += s.end - s.start }
-            let voices = talk.sorted { $0.value > $1.value }.map { "\(Int($0.value))s" }.joined(separator: " ")
+            let ranked = talk.sorted { $0.value > $1.value }
+            let voices = ranked.map { "\($0.key):\(Int($0.value))s" }.joined(separator: " ")
             print("threshold \(t)\t\(talk.count) voices\t\(segs.count) segments\t\(voices)")
+            if let camEmbedder, ranked.count >= 2 {
+                try await Self.printCosines(ranked.prefix(6).map(\.key), segments: segs, samples: track.samples, embedder: camEmbedder)
+            }
         }
+    }
+
+    private static func printCosines(_ slots: [String], segments: [DiarSegment], samples: [Float], embedder: VoiceEmbedder) async throws {
+        var vectors: [(String, [Float])] = []
+        for slot in slots {
+            let mine = segments.filter { $0.slot == slot && $0.end - $0.start >= 1.5 }.sorted { ($0.end - $0.start) > ($1.end - $1.start) }
+            var audio: [Float] = []
+            for s in mine where Double(audio.count) / 16_000 < 30 {
+                let a = max(0, min(samples.count, Int(s.start * 16_000)))
+                let b = max(a, min(samples.count, Int(s.end * 16_000)))
+                audio += samples[a..<b]
+            }
+            guard Double(audio.count) / 16_000 >= 2.0 else { continue }
+            vectors.append((slot, try await embedder.embed(audio)))
+        }
+        var pairs: [String] = []
+        for i in vectors.indices {
+            for j in (i + 1)..<vectors.count {
+                pairs.append(String(format: "%@/%@=%.2f", vectors[i].0, vectors[j].0, VoiceEmbedder.cosine(vectors[i].1, vectors[j].1)))
+            }
+        }
+        if !pairs.isEmpty { print("  cam++ cosines: " + pairs.joined(separator: " ")) }
     }
 }
 
