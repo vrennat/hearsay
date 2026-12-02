@@ -1,4 +1,5 @@
 import Foundation
+import HearsayCore
 import SwiftUI
 
 /// Bar physics for the pill's level meter (spec amendment: 12-16 thin bars that spring up and ease
@@ -13,6 +14,8 @@ final class MeterState {
     private var sys = [Double](repeating: 0, count: barCount)
     private var shape = [Double](repeating: 0, count: barCount)
     private var last: TimeInterval = 0
+    private var lastReadoutStep: TimeInterval = 0
+    private(set) var readout = DecibelReadout()
 
     init(levels: @escaping () -> (Float, Float)) {
         self.levels = levels
@@ -36,6 +39,10 @@ final class MeterState {
         last = t
         let (m, s) = levels()
         micLevel = Self.norm(m)
+        if t - lastReadoutStep >= 0.04 {
+            lastReadoutStep = t
+            readout.step(rawDB: m, at: t)
+        }
         if reduceMotion {
             for i in 0..<Self.barCount {
                 mic[i] = Self.norm(m) * shape[i]
@@ -100,6 +107,57 @@ final class MeterState {
         case ..<0.35: "Quiet"
         case ..<0.75: "Speaking"
         default: "Loud"
+        }
+    }
+
+    func sampleReadout(at t: TimeInterval, mutedOrPaused: Bool) -> DecibelReadout {
+        if mutedOrPaused {
+            readout.reset()
+            return readout
+        }
+        if t - lastReadoutStep >= 0.04 {
+            lastReadoutStep = t
+            let (m, _) = levels()
+            readout.step(rawDB: m, at: t)
+        }
+        return readout
+    }
+}
+
+/// Fixed-width ~4 Hz microphone dBFS readout beside the pill's bar meter.
+/// Reserves `"−88 dB"` up front so digits never shift the pill horizontally.
+struct DecibelReadoutView: View {
+    let state: MeterState
+    let active: Bool
+    let mutedOrPaused: Bool
+
+    static let font = Font.system(size: 11, weight: .semibold)
+
+    var body: some View {
+        TimelineView(.animation(minimumInterval: 0.12, paused: !active)) { tl in
+            let r = state.sampleReadout(at: tl.date.timeIntervalSinceReferenceDate, mutedOrPaused: mutedOrPaused)
+            Text(verbatim: "−88 dB")
+                .font(Self.font).monospacedDigit().lineLimit(1).fixedSize()
+                .hidden()
+                .overlay(alignment: .trailing) {
+                    Text(verbatim: r.formatted)
+                        .font(Self.font).monospacedDigit().lineLimit(1).fixedSize()
+                        .foregroundStyle(Self.color(for: r.zone))
+                }
+                .accessibilityElement(children: .ignore)
+                .accessibilityLabel("Microphone decibels")
+                .accessibilityValue(r.spokenDescription)
+                .accessibilityAddTraits(.updatesFrequently)
+        }
+    }
+
+    static func color(for zone: DecibelReadout.Zone) -> Color {
+        switch zone {
+        case .silent: .white.opacity(0.42)
+        case .quiet: Color(red: 0.64, green: 0.80, blue: 0.94)
+        case .ideal: Color(red: 0.52, green: 0.94, blue: 0.68)
+        case .warm: Color(red: 1.0, green: 0.78, blue: 0.32)
+        case .hot: Color(red: 1.0, green: 0.45, blue: 0.38)
         }
     }
 }

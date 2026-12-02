@@ -18,6 +18,8 @@ final class PillModel {
     var callPrompt: String?
     /// Recording paused from the pill: the meter rests and the elapsed label says Paused.
     var paused = false
+    /// Optional microphone dBFS readout (`−18 dB`) alongside the level bars.
+    var showDecibels = Prefs.pillDecibelsOn
     @ObservationIgnored var onStop: () -> Void = {}
     @ObservationIgnored var onKeepGoing: () -> Void = {}
     @ObservationIgnored var onPause: () -> Void = {}
@@ -34,6 +36,7 @@ struct PillGeometry: Equatable {
     /// Left of the notch: elapsed (`m:ss`) and meter. Grows to `longLeftWidth` at the hour mark.
     static let leftWidth: CGFloat = 116
     static let longLeftWidth: CGFloat = 140
+    static let decibelExtraWidth: CGFloat = 46
     static let rightPad: CGFloat = 10
     static let rowHeight: CGFloat = 28
 
@@ -47,14 +50,16 @@ struct PillGeometry: Equatable {
 
     /// `longElapsed`: the meeting has passed an hour, so the pill reserves `h:mm:ss`.
     @MainActor
-    static func make(for screen: NSScreen, longElapsed: Bool = false) -> PillGeometry {
+    static func make(for screen: NSScreen, longElapsed: Bool = false, showDecibels: Bool = false) -> PillGeometry {
         let f = screen.frame
         let inset = screen.safeAreaInsets.top
+        let dbExtra = showDecibels ? decibelExtraWidth : 0
         if inset > 0, let l = screen.auxiliaryTopLeftArea, let r = screen.auxiliaryTopRightArea {
             // Widths only, so it works whether the areas are reported in screen or global coordinates.
             let notchMinX = f.minX + l.width
             let notchMaxX = f.maxX - r.width
-            let left = longElapsed ? longLeftWidth : leftWidth
+            let desiredLeft = (longElapsed ? longLeftWidth : leftWidth) + dbExtra
+            let left = min(desiredLeft, max(leftWidth, l.width - 80))
             let x = notchMinX - left
             let w = left + (notchMaxX - notchMinX) + rightPad
             let c = NSRect(x: x, y: f.maxY - inset, width: w, height: inset)
@@ -62,13 +67,15 @@ struct PillGeometry: Equatable {
             return PillGeometry(collapsed: c, expanded: e, bandHeight: inset, contentWidth: left, hasNotch: true)
         }
         let bar = max(NSStatusBar.system.thickness, f.maxY - screen.visibleFrame.maxY)
-        // Sized to the elapsed label + meter so nothing floats loose; the expanded row grows outward
-        // from the same centre.
-        let w: CGFloat = longElapsed ? 160 : 136
-        let c = NSRect(x: f.midX - w / 2, y: f.maxY - bar, width: w, height: bar)
+        let topY = min(screen.visibleFrame.maxY, f.maxY - bar)
+        let pillH: CGFloat = 28
+        // Hung flush BELOW the menu bar (`topY - pillH`), never inside the menu bar strip where dark
+        // menu bar chrome camouflages it on non-notch external monitors (e.g. 4K AW3225QF).
+        let w: CGFloat = (longElapsed ? 164 : 142) + dbExtra
+        let c = NSRect(x: f.midX - w / 2, y: topY - pillH, width: w, height: pillH)
         // Wide enough for the "Meeting over?" row: label, Keep going and Stop.
-        let e = NSRect(x: f.midX - w / 2 - 76, y: f.maxY - bar - rowHeight, width: w + 152, height: bar + rowHeight)
-        return PillGeometry(collapsed: c, expanded: e, bandHeight: bar, contentWidth: w, hasNotch: false)
+        let e = NSRect(x: f.midX - w / 2 - 76, y: topY - pillH - rowHeight, width: w + 152, height: pillH + rowHeight)
+        return PillGeometry(collapsed: c, expanded: e, bandHeight: pillH, contentWidth: w, hasNotch: false)
     }
 }
 
@@ -93,8 +100,11 @@ final class NotchPillController {
     func show(model: PillModel) {
         hide()
         self.model = model
-        let screen = NSScreen.screens.first { $0.safeAreaInsets.top > 0 } ?? NSScreen.main ?? NSScreen.screens[0]
-        let g = PillGeometry.make(for: screen, longElapsed: model.elapsed >= 3600)
+        // Show on the active display (`NSScreen.main`) first so multi-monitor setups (e.g. external 4K
+        // primary + side MacBook) always place the timer on the screen you are actively using.
+        let screen = NSScreen.main ?? NSScreen.screens.first { $0.safeAreaInsets.top > 0 } ?? NSScreen.screens[0]
+        let showDB = model.callPrompt == nil && model.showDecibels
+        let g = PillGeometry.make(for: screen, longElapsed: model.elapsed >= 3600, showDecibels: showDB)
         geometry = g
         model.onHover = { [weak self] h in self?.setExpanded(h) }
         let p = PillPanel(contentRect: g.collapsed, styleMask: [.borderless, .nonactivatingPanel], backing: .buffered, defer: false)
@@ -131,10 +141,13 @@ final class NotchPillController {
         WindowInventory.log("pill shown")
     }
 
-    /// Rebuilds the panel at the hour mark so the no-notch pill grows to fit `h:mm:ss`.
+    /// Rebuilds the panel at the hour mark so the pill grows to fit `h:mm:ss`.
     func relayout() {
-        guard let model, let geometry, !geometry.hasNotch else { return }
+        guard let model else { return }
+        let wasExpanded = model.expanded
+        model.expanded = false
         show(model: model)
+        if wasExpanded { setExpanded(true) }
     }
 
     func setExpanded(_ on: Bool) {
@@ -266,6 +279,15 @@ struct NotchPillView: View {
         .contentShape(PillShape(radius: 11))
         .onHover { model.onHover($0) }
         .onChange(of: model.elapsed >= 3600) { NotchPillController.shared.relayout() }
+        .contextMenu {
+            if model.callPrompt == nil {
+                Button(model.showDecibels ? "Hide Mic Level (dB)" : "Show Mic Level (dB)") {
+                    let next = !Prefs.pillDecibelsOn
+                    Prefs.defaults.set(next, forKey: Prefs.pillDecibels)
+                    RecordingUI.shared.notchPillSettingChanged()
+                }
+            }
+        }
         .environment(\.colorScheme, .dark)
         .accessibilityElement(children: .contain)
         .accessibilityLabel("Hearsay recording")
@@ -280,12 +302,18 @@ struct NotchPillView: View {
         if geometry.hasNotch {
             PillShape(radius: 11).fill(Color.black)
         } else {
-            Color.clear.glassEffect(.regular.tint(.black.opacity(0.35)), in: PillShape(radius: 11))
+            PillShape(radius: 11)
+                .fill(Color(white: 0.06, opacity: 0.94))
+                .overlay {
+                    PillRimShape(radius: 11)
+                        .stroke(Color.white.opacity(0.16), lineWidth: 1)
+                }
         }
     }
 
     private var band: some View {
-        HStack(spacing: 10) {
+        let showDB = model.callPrompt == nil && model.showDecibels
+        return HStack(spacing: showDB ? 8 : 10) {
             if model.callPrompt != nil {
                 Label("In a call", systemImage: "phone.fill")
                     .labelStyle(.titleAndIcon)
@@ -314,13 +342,20 @@ struct NotchPillView: View {
                         LevelMeter(state: model.meter, active: model.active)
                     }
                 }
-                .frame(width: 46, height: max(10, geometry.bandHeight * 0.48))
+                .frame(width: showDB ? 44 : 46, height: max(10, geometry.bandHeight * 0.48))
+                if showDB {
+                    DecibelReadoutView(
+                        state: model.meter,
+                        active: model.active,
+                        mutedOrPaused: model.paused || model.warningLabel == "No mic"
+                    )
+                }
             }
         }
         .padding(.leading, geometry.hasNotch ? 12 : 0)
         .padding(.trailing, geometry.hasNotch ? 6 : 0)
         .frame(maxWidth: .infinity, alignment: geometry.hasNotch ? .leading : .center)
-        .help(model.warning ? "Recording, but no mic audio for 10 seconds" : "Recording. Hover to show the title and Stop.")
+        .help(model.warning ? "Recording, but audio is silent. Hover for controls." : "Recording. Hover for controls, or right-click to toggle dB readout.")
     }
 }
 
@@ -371,6 +406,21 @@ struct PillShape: Shape {
         p.addLine(to: CGPoint(x: r.minX + radius, y: r.maxY))
         p.addQuadCurve(to: CGPoint(x: r.minX, y: r.maxY - radius), control: CGPoint(x: r.minX, y: r.maxY))
         p.closeSubpath()
+        return p
+    }
+}
+
+/// Hairline rim along the left, bottom, and right edges (open along the top edge flush against the menu bar).
+struct PillRimShape: Shape {
+    let radius: CGFloat
+    func path(in r: CGRect) -> Path {
+        var p = Path()
+        p.move(to: CGPoint(x: r.minX + 0.5, y: r.minY))
+        p.addLine(to: CGPoint(x: r.minX + 0.5, y: r.maxY - radius))
+        p.addQuadCurve(to: CGPoint(x: r.minX + radius, y: r.maxY - 0.5), control: CGPoint(x: r.minX + 0.5, y: r.maxY - 0.5))
+        p.addLine(to: CGPoint(x: r.maxX - radius, y: r.maxY - 0.5))
+        p.addQuadCurve(to: CGPoint(x: r.maxX - 0.5, y: r.maxY - radius), control: CGPoint(x: r.maxX - 0.5, y: r.maxY - 0.5))
+        p.addLine(to: CGPoint(x: r.maxX - 0.5, y: r.minY))
         return p
     }
 }

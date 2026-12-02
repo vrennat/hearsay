@@ -80,22 +80,14 @@ enum MenuPreview {
             case "cleanup": .cleanup
             default: nil
             }
-            let style = value("--preview-menu-style").flatMap(MenuStyle.init) ?? MenuStyle.current
-            if style == .menu {
-                // A status-item NSMenu cannot be drawn headless; print its items instead.
-                print(StandardMenu.dump(model: AppModel.shared))
-                fflush(stdout)
-                DispatchQueue.main.async { NSApp.terminate(nil) }
-                return
-            }
-            view = AnyView(MenuContent(model: AppModel.shared, selected: hover).fixedSize())
+            view = AnyView(MenuContent(model: AppModel.shared, hovered: hover).fixedSize())
             title = "Menu preview"
         } else if let tab = value("--preview-settings") {
             let t: SettingsView.Tab = switch tab {
             case "recording": .recording
             case "storage": .storage
             case "dictation": .dictation
-            case "agents": .agents
+            case "tools", "agents", "cli": .tools
             default: .general
             }
             view = AnyView(SettingsView(initial: t))

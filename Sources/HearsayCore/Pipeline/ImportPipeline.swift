@@ -4,9 +4,9 @@ import Foundation
 /// `hearsay import`: copy an audio file into a new meeting as its `mic` stream, then run the full
 /// post-call pipeline on it (`ProcessPipeline`).
 public enum ImportPipeline {
-    public static func run(
-        audio source: URL, store: MeetingStore, title: String?, options: ProcessOptions = ProcessOptions()
-    ) async throws -> String {
+    /// Copies `source` into a newly created meeting folder as `audio/mic.<ext>` and writes `meeting.json`
+    /// with status `.recorded`, ready for `ProcessPipeline` or `ProcessingQueue`.
+    public static func stage(audio source: URL, store: MeetingStore, title: String? = nil) throws -> String {
         try store.prepare()
         let attrs = try? FileManager.default.attributesOfItem(atPath: source.path)
         let startedAt = JSONCoding.millisecondRounded((attrs?[.creationDate] as? Date) ?? Date())
@@ -28,7 +28,13 @@ public enum ImportPipeline {
             streams: [AudioStream(kind: .mic, file: "audio/\(dest.lastPathComponent)", startOffset: 0,
                                   sampleRate: format?.sampleRate, channels: format.map { Int($0.channelCount) })])
         try store.saveMeeting(meeting)
+        return id
+    }
 
+    public static func run(
+        audio source: URL, store: MeetingStore, title: String?, options: ProcessOptions = ProcessOptions()
+    ) async throws -> String {
+        let id = try stage(audio: source, store: store, title: title)
         try await ProcessPipeline.process(meetingID: id, store: store, options: options)
         return id
     }

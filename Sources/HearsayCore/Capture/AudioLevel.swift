@@ -48,3 +48,105 @@ public struct AudioLevel: Sendable, Equatable {
         ChannelFold.dBFS(channels, frames: frames, floor: floor)
     }
 }
+
+/// Smoothed microphone dBFS readout for the recording pill, tuned so syllable-rate RMS swings stay
+/// readable (~4 Hz display cadence with fast attack, smooth release, and a short inter-word hold).
+public struct DecibelReadout: Sendable, Equatable {
+    public enum Zone: Sendable, Equatable {
+        case silent   // < -52 dBFS (after hold expires)
+        case quiet    // -52 ..< -28 dBFS
+        case ideal    // -28 ... -9 dBFS
+        case warm     // -9 ..< -5 dBFS
+        case hot      // >= -5 dBFS
+    }
+
+    public static let silenceGate: Float = -52
+    public static let holdDuration: Double = 1.0
+    public static let displayInterval: Double = 0.25
+
+    public private(set) var smoothedDB: Float = AudioLevel.floor
+    public private(set) var displayedDB: Int?
+    public private(set) var zone: Zone = .silent
+
+    private var lastStepAt: Double?
+    private var lastActiveAt: Double?
+    private var lastDisplayAt: Double?
+
+    public init() {}
+
+    public mutating func reset() {
+        smoothedDB = AudioLevel.floor
+        displayedDB = nil
+        zone = .silent
+        lastStepAt = nil
+        lastActiveAt = nil
+        lastDisplayAt = nil
+    }
+
+    public mutating func step(rawDB: Float, at now: Double) {
+        let dt = lastStepAt.map { min(0.25, max(0, now - $0)) } ?? (1.0 / 60.0)
+        lastStepAt = now
+
+        if rawDB <= AudioLevel.floor + 1 {
+            // Stream stopped or muted: clear immediately rather than holding stale numbers.
+            if let active = lastActiveAt, now - active >= 0.35 {
+                reset()
+                lastStepAt = now
+                return
+            }
+        }
+
+        if rawDB >= Self.silenceGate {
+            lastActiveAt = now
+            if smoothedDB < Self.silenceGate {
+                smoothedDB = rawDB
+            } else {
+                // Fast attack (~110 ms) so loud peaks register promptly; ~420 ms release for steady reading.
+                let alpha = Float(1.0 - exp(-dt * (rawDB > smoothedDB ? 9.0 : 2.4)))
+                smoothedDB += (rawDB - smoothedDB) * alpha
+            }
+        } else if let active = lastActiveAt, now - active < Self.holdDuration {
+            let alpha = Float(1.0 - exp(-dt * 1.6))
+            smoothedDB += (max(Self.silenceGate - 2, rawDB) - smoothedDB) * alpha
+        } else {
+            smoothedDB = AudioLevel.floor
+            displayedDB = nil
+            zone = .silent
+            lastDisplayAt = nil
+            return
+        }
+
+        let urgentPeak = smoothedDB >= -5 && zone != .hot
+        if !urgentPeak, let lastDisp = lastDisplayAt, now - lastDisp < Self.displayInterval, displayedDB != nil {
+            return
+        }
+        lastDisplayAt = now
+        let rounded = max(-60, min(0, Int(smoothedDB.rounded())))
+        displayedDB = rounded
+        zone = Self.classify(Float(rounded))
+    }
+
+    public static func classify(_ db: Float) -> Zone {
+        if db < silenceGate { return .silent }
+        if db < -28 { return .quiet }
+        if db <= -9 { return .ideal }
+        if db < -5 { return .warm }
+        return .hot
+    }
+
+    public var formatted: String {
+        guard let db = displayedDB else { return "— dB" }
+        return db == 0 ? "0 dB" : "−\(abs(db)) dB"
+    }
+
+    public var spokenDescription: String {
+        guard let db = displayedDB else { return "Silent" }
+        let status = switch zone {
+        case .silent: "silent"
+        case .quiet: "quiet"
+        case .ideal: "normal"
+        case .warm, .hot: "loud"
+        }
+        return "\(db) decibels, \(status)"
+    }
+}

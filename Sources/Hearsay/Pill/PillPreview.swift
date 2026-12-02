@@ -17,6 +17,7 @@ enum PillPreview {
         let expanded = args.contains("--preview-expanded")
         let started = Date()
         let m = PillModel(levels: synthetic)
+        if args.contains("--preview-db") { m.showDecibels = true }
         m.title = "Preview: Weekly design sync with a long title"
         m.onStop = { NotchPillController.shared.hide() }
         m.elapsed = fixed ?? 0

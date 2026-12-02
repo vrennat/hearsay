@@ -1,6 +1,9 @@
 import Foundation
 
-/// Spelling fixes from `glossary.txt` lines of the form `wrong => Right`; `#` starts a comment.
+/// Spelling fixes and custom vocabulary from `glossary.txt`.
+/// Lines of the form `wrong => Right` apply deterministic text replacement AND acoustic CTC boosting;
+/// standalone lines (`Term`) add acoustic CTC vocabulary boosting without forcing blind text substitution.
+/// `#` starts a comment.
 public struct Glossary: Sendable, Equatable {
     public static let fileName = "glossary.txt"
 
@@ -10,20 +13,47 @@ public struct Glossary: Sendable, Equatable {
     }
 
     public let entries: [Entry]
+    /// Standalone proper nouns / jargon lines (without `=>`) for CTC acoustic vocabulary boosting.
+    public let terms: [String]
 
-    public init(entries: [Entry]) { self.entries = entries }
+    public init(entries: [Entry], terms: [String] = []) {
+        self.entries = entries
+        self.terms = terms
+    }
 
     public init(text: String) {
-        entries = text.split(whereSeparator: \.isNewline).compactMap { line in
+        var parsedEntries: [Entry] = []
+        var parsedTerms: [String] = []
+        for line in text.split(whereSeparator: \.isNewline) {
             let s = line.trimmingCharacters(in: .whitespaces)
-            guard !s.isEmpty, !s.hasPrefix("#") else { return nil }
-            let parts = s.components(separatedBy: "=>")
-            guard parts.count == 2 else { return nil }
-            let wrong = parts[0].trimmingCharacters(in: .whitespaces)
-            let right = parts[1].trimmingCharacters(in: .whitespaces)
-            guard !wrong.isEmpty, !right.isEmpty else { return nil }
-            return Entry(wrong: wrong, right: right)
+            guard !s.isEmpty, !s.hasPrefix("#") else { continue }
+            if s.contains("=>") {
+                let parts = s.components(separatedBy: "=>")
+                guard parts.count == 2 else { continue }
+                let wrong = parts[0].trimmingCharacters(in: .whitespaces)
+                let right = parts[1].trimmingCharacters(in: .whitespaces)
+                guard !wrong.isEmpty, !right.isEmpty else { continue }
+                parsedEntries.append(Entry(wrong: wrong, right: right))
+            } else {
+                parsedTerms.append(s)
+            }
         }
+        entries = parsedEntries
+        terms = parsedTerms
+    }
+
+    public static func url(root: URL) -> URL {
+        root.appendingPathComponent(fileName)
+    }
+
+    public static func loadRawText(root: URL) -> String {
+        (try? String(contentsOf: url(root: root), encoding: .utf8)) ?? ""
+    }
+
+    public static func saveRawText(_ text: String, root: URL) throws {
+        try FileManager.default.createDirectory(at: root, withIntermediateDirectories: true)
+        let normalized = text.hasSuffix("\n") || text.isEmpty ? text : text + "\n"
+        try AtomicFile.write(Data(normalized.utf8), to: url(root: root))
     }
 
     public static func load(root: URL) -> Glossary {

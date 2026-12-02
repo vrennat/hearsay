@@ -47,6 +47,8 @@ final class RecordingSession {
     /// Held for `AudioLevel.activeHold` so the menu's Hearing/Quiet word does not flicker.
     private(set) var micActive = false
     private(set) var callActive = false
+    private(set) var micMuted = false
+    private(set) var callMuted = false
 
     private let mic: MicCapture
     private let tap: SystemTapCapture
@@ -57,6 +59,8 @@ final class RecordingSession {
     private var lastMicRetry: Double = 0
     private var lastTapRetry: Double = 0
     private var outputActiveSince: Double?
+    private var micUnmutedAt: Double?
+    private var callUnmutedAt: Double?
     private(set) var isStopped = false
     private let pauseGate = PauseGate()
     /// Paused from the pill: nothing is recorded or transcribed until resumed.
@@ -73,12 +77,50 @@ final class RecordingSession {
         Announce.post(paused ? "Recording paused" : "Recording resumed")
     }
 
-    private init(store: MeetingStore, meeting: Meeting, startHost: UInt64, sleepGuard: SleepGuard) {
+    func setMicMuted(_ muted: Bool) {
+        guard !isStopped, muted != micMuted else { return }
+        micMuted = muted
+        mic.setMuted(muted)
+        if muted {
+            LevelBox.shared.clear(.mic)
+            micLevel = AudioLevel.floor
+            micActive = false
+            warnings.remove(.micSilent)
+            warnings = warnings.filter { if case .micFailed = $0 { return false }; return true }
+            Notifier.remove(id: "mic-silent")
+        } else {
+            micUnmutedAt = HostClock.seconds(HostClock.now())
+        }
+        Announce.post(muted ? "Microphone muted" : "Microphone unmuted")
+    }
+
+    func setCallMuted(_ muted: Bool) {
+        guard !isStopped, muted != callMuted else { return }
+        callMuted = muted
+        tap.setMuted(muted)
+        outputActiveSince = nil
+        if muted {
+            LevelBox.shared.clear(.system)
+            systemLevel = AudioLevel.floor
+            callActive = false
+            warnings.remove(.callSilent)
+            warnings = warnings.filter { if case .tapFailed = $0 { return false }; return true }
+            Notifier.remove(id: "call-silent")
+        } else {
+            callUnmutedAt = HostClock.seconds(HostClock.now())
+        }
+        Announce.post(muted ? "Call audio muted" : "Call audio unmuted")
+    }
+
+    private init(store: MeetingStore, meeting: Meeting, startHost: UInt64, sleepGuard: SleepGuard,
+                 micMuted: Bool, callMuted: Bool) {
         self.store = store
         self.meeting = meeting
         self.startedAt = meeting.startedAt
         self.startHost = startHost
         self.sleepGuard = sleepGuard
+        self.micMuted = micMuted
+        self.callMuted = callMuted
         let audio = store.folder(meeting.id).appendingPathComponent("audio", isDirectory: true)
         mic = MicCapture(url: audio.appendingPathComponent("mic.caf"), meetingStartHostTime: startHost)
         tap = SystemTapCapture(url: audio.appendingPathComponent("system.caf"), meetingStartHostTime: startHost)
@@ -87,13 +129,15 @@ final class RecordingSession {
 
     /// Creates the meeting (`meeting.json` written once, status `recording`) and starts both streams.
     /// A stream that fails to start is a warning, not a failed recording: the other one still records.
-    static func start(store: MeetingStore, title: String?, sleepGuard: SleepGuard) async throws -> RecordingSession {
+    static func start(store: MeetingStore, title: String?, sleepGuard: SleepGuard,
+                      micMuted: Bool = false, callMuted: Bool = false) async throws -> RecordingSession {
         let log = HSLog("session")
-        await requestMicAccess(log: log)
+        if !micMuted { await requestMicAccess(log: log) }
         let startHost = HostClock.now()
         let meeting = try RecordingLifecycle.begin(store: store, startedAt: Date(), title: title)
-        let s = RecordingSession(store: store, meeting: meeting, startHost: startHost, sleepGuard: sleepGuard)
-        log.info("Recording \(meeting.id) in \(store.root.path)")
+        let s = RecordingSession(store: store, meeting: meeting, startHost: startHost, sleepGuard: sleepGuard,
+                                 micMuted: micMuted, callMuted: callMuted)
+        log.info("Recording \(meeting.id) in \(store.root.path) (micMuted=\(micMuted), callMuted=\(callMuted))")
         s.lock.acquire()
         s.sleepGuard.engage(reason: "Hearsay is recording a meeting")
         s.begin()
@@ -118,11 +162,11 @@ final class RecordingSession {
         )
         mic.onPCM = { b, h in feed.push(.mic, b, hostTime: h) }
         tap.onPCM = { b, h in feed.push(.system, b, hostTime: h) }
-        do { try mic.start() } catch {
+        do { try mic.start(muted: micMuted) } catch {
             log.error("Mic did not start: \(error)")
             warnings.insert(.micFailed(String(describing: error)))
         }
-        do { try tap.start() } catch {
+        do { try tap.start(muted: callMuted) } catch {
             log.error("Tap did not start: \(error)")
             warnings.insert(.tapFailed(String(describing: error)))
         }
@@ -139,48 +183,50 @@ final class RecordingSession {
         let (m, s) = LevelBox.shared.snapshot()
         micActivity = m
         systemActivity = s
-        micLevel = m.displayLevel(now: now)
-        systemLevel = s.displayLevel(now: now)
-        micActive = m.isHearing(now: now)
-        callActive = s.isFlowing(now: now)
+        micLevel = micMuted ? AudioLevel.floor : m.displayLevel(now: now)
+        systemLevel = callMuted ? AudioLevel.floor : s.displayLevel(now: now)
+        micActive = !micMuted && m.isHearing(now: now)
+        callActive = !callMuted && s.isFlowing(now: now)
         RecordingUI.shared.tick(self, nowHost: now, mic: m, system: s, callAppAudio: callApps.callAppAudio)
 
         // Mic watchdog: no buffer for 10 s -> warn, notify once, retry every 10 s; clear on return.
-        // Paused: no buffers on purpose. After a resume, count from the resume.
+        // Paused or muted: no buffers on purpose. After a resume/unmute, count from then.
         if isPaused {
             outputActiveSince = nil
             return
         }
-        let sinceMic = now - max(m.lastBufferAt ?? HostClock.seconds(startHost), resumedAt ?? 0)
-        if sinceMic >= Self.micSilenceLimit {
-            if !warnings.contains(.micSilent) {
-                warnings.insert(.micSilent)
-                log.error("No mic buffer for \(Int(sinceMic)) s")
-                Notifier.post(id: "mic-silent", title: "Hearsay is not hearing the mic",
-                              body: "No microphone audio for 10 seconds. Still trying.")
+        if !micMuted {
+            let sinceMic = now - max(m.lastBufferAt ?? HostClock.seconds(startHost), max(resumedAt ?? 0, micUnmutedAt ?? 0))
+            if sinceMic >= Self.micSilenceLimit {
+                if !warnings.contains(.micSilent) {
+                    warnings.insert(.micSilent)
+                    log.error("No mic buffer for \(Int(sinceMic)) s")
+                    Notifier.post(id: "mic-silent", title: "Hearsay isn’t hearing your mic",
+                                  body: "No microphone audio for 10 seconds. Reconnecting.")
+                }
+                if now - lastMicRetry >= Self.micSilenceLimit {
+                    lastMicRetry = now
+                    mic.restart(reason: "no mic buffer for \(Int(sinceMic)) s")
+                }
+            } else if warnings.contains(.micSilent) {
+                warnings.remove(.micSilent)
+                warnings = warnings.filter { if case .micFailed = $0 { return false } else { return true } }
+                log.info("Mic buffers are back")
+                Notifier.remove(id: "mic-silent")
             }
-            if now - lastMicRetry >= Self.micSilenceLimit {
-                lastMicRetry = now
-                mic.restart(reason: "no mic buffer for \(Int(sinceMic)) s")
-            }
-        } else if warnings.contains(.micSilent) {
-            warnings.remove(.micSilent)
-            warnings = warnings.filter { if case .micFailed = $0 { return false } else { return true } }
-            log.info("Mic buffers are back")
-            Notifier.remove(id: "mic-silent")
         }
 
         // System-tap watchdog: if another process is actively outputting audio (`kAudioProcessPropertyIsRunningOutput`)
         // yet the tap has delivered zero buffers for 15 s, rebuild the tap and surface a warning until audio flows.
-        if callApps.otherAppPlayingOutput {
+        if !callMuted, callApps.otherAppPlayingOutput {
             if outputActiveSince == nil { outputActiveSince = now }
-            let sinceTap = now - max(s.lastBufferAt ?? 0, outputActiveSince!, resumedAt ?? 0)
+            let sinceTap = now - max(s.lastBufferAt ?? 0, max(outputActiveSince!, max(resumedAt ?? 0, callUnmutedAt ?? 0)))
             if sinceTap >= Self.callSilenceLimit {
                 if !warnings.contains(.callSilent) {
                     warnings.insert(.callSilent)
                     log.error("Other app playing output, but no tap buffer for \(Int(sinceTap)) s")
-                    Notifier.post(id: "call-silent", title: "Hearsay is not hearing call audio",
-                                  body: "Audio is playing, but no system audio reached Hearsay for 15 seconds. Reconnecting.")
+                    Notifier.post(id: "call-silent", title: "Hearsay isn’t hearing call audio",
+                                  body: "Audio is playing, but nothing reached Hearsay for 15 seconds. Reconnecting.")
                 }
                 if now - lastTapRetry >= Self.callSilenceLimit {
                     lastTapRetry = now
@@ -252,6 +298,11 @@ final class LevelBox: @unchecked Sendable {
     private var system = AudioLevel()
 
     func reset() { lock.lock(); mic = AudioLevel(); system = AudioLevel(); lock.unlock() }
+
+    func clear(_ kind: StreamKind) {
+        lock.lock(); defer { lock.unlock() }
+        if kind == .mic { mic = AudioLevel() } else { system = AudioLevel() }
+    }
 
     func record(_ kind: StreamKind, _ db: Float, _ t: Double) {
         lock.lock(); defer { lock.unlock() }

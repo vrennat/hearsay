@@ -81,6 +81,7 @@ enum CA {
     }
 
     static func deviceUID(_ device: AudioObjectID) -> String? { string(device, kAudioDevicePropertyDeviceUID) }
+    static func deviceName(_ device: AudioObjectID) -> String? { string(device, kAudioObjectPropertyName) }
 
     /// Core Audio process object for a pid, or nil if that process has no audio client.
     static func processObject(pid: pid_t) -> AudioObjectID? {

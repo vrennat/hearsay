@@ -11,15 +11,16 @@ enum Prefs {
 
     static let cleanup = "cleanup"
     static let notchPill = "notchPill"
+    static let pillDecibels = "pillDecibels"
     static let promptOnCall = "promptOnCall"
+    static let micMuted = "micMuted"
+    static let callMuted = "callMuted"
     static let userName = "userName"
     static let keepAudioDays = "keepAudioDays"
     static let keepTranscriptDays = "keepTranscriptDays"
     static let dictation = "dictation"
     static let dictationKey = "dictationKey"
     static let encryptRecordings = "encryptRecordings"
-    /// "menu" (default, a standard NSMenu) or "panel" (the rich window panel); read once at launch.
-    static let menuStyle = "menuStyle"
 
     static var encryptRecordingsOn: Bool { defaults.object(forKey: encryptRecordings) as? Bool ?? true }
 
@@ -31,7 +32,10 @@ enum Prefs {
     static var keepAudioDaysValue: Int { defaults.object(forKey: keepAudioDays) as? Int ?? defaultKeepAudioDays }
     static var keepTranscriptDaysValue: Int { defaults.object(forKey: keepTranscriptDays) as? Int ?? defaultKeepTranscriptDays }
     static var notchPillOn: Bool { defaults.object(forKey: notchPill) as? Bool ?? true }
+    static var pillDecibelsOn: Bool { defaults.bool(forKey: pillDecibels) }
     static var promptOnCallOn: Bool { defaults.object(forKey: promptOnCall) as? Bool ?? true }
+    static var micMutedOn: Bool { defaults.bool(forKey: micMuted) }
+    static var callMutedOn: Bool { defaults.bool(forKey: callMuted) }
 
     static var cleanupOn: Bool { defaults.object(forKey: cleanup) as? Bool ?? true }
     static var dictationOn: Bool { defaults.bool(forKey: dictation) }

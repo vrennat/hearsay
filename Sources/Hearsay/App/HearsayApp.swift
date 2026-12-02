@@ -6,19 +6,9 @@ import SwiftUI
 struct HearsayApp: App {
     @NSApplicationDelegateAdaptor(AppDelegate.self) private var delegate
     @State private var model = AppModel.shared
-    /// Read once: a scene's style cannot change while the app runs (Settings offers a restart).
-    private let style = MenuStyle.current
 
     var body: some Scene {
-        // `SceneBuilder` takes no `if`, so both extras exist and `isInserted` shows only the chosen one.
-        MenuBarExtra(isInserted: .constant(style == .menu)) {
-            StandardMenuContent(model: model)
-        } label: {
-            MenuBarIcon(state: model.menuBarState)
-        }
-        .menuBarExtraStyle(.menu)
-
-        MenuBarExtra(isInserted: .constant(style == .panel)) {
+        MenuBarExtra {
             MenuContent(model: model)
         } label: {
             MenuBarIcon(state: model.menuBarState)

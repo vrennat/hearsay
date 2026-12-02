@@ -12,11 +12,15 @@ struct MainMenuCommands: Commands {
         }
         CommandGroup(replacing: .newItem) {
             Button("New Recording") {
-                MainWindowController.shared.show()
+                MainWindowController.shared.show(autoSelectLatest: false)
                 MainWindowModel.startRecording()
             }
             .keyboardShortcut("n")
             .disabled(model.isRecording)
+            Button("Import Audio…") {
+                model.chooseAndImportAudio()
+            }
+            .keyboardShortcut("i")
             Divider()
             Button("Confirm Names…") { ConfirmNamesWindowController.shared.show() }
             Button("Open Meetings Folder") { NSWorkspace.shared.open(model.store.root) }

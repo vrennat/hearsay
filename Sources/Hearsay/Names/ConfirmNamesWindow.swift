@@ -23,8 +23,9 @@ final class ConfirmNamesModel {
             let people = NameReview.pending(store: store, me: me)
             var titles: [String: String] = [:]
             for id in Set(people.flatMap { $0.entries.map(\.meetingID) }) { titles[id] = (try? store.loadMeeting(id))?.title }
+            let resolvedTitles = titles
             await MainActor.run {
-                self.people = people; self.titles = titles; self.loading = false
+                self.people = people; self.titles = resolvedTitles; self.loading = false
             }
         }
     }
@@ -77,7 +78,7 @@ struct ConfirmNamesView: View {
 
     var body: some View {
         VStack(alignment: .leading, spacing: 0) {
-            Text("Confirm the names that are right. Only confirmed names are used to recognise people in new meetings.")
+            Text("Confirm guessed speaker names so Hearsay can recognize their voices in future meetings.")
                 .font(.callout).foregroundStyle(.secondary)
                 .fixedSize(horizontal: false, vertical: true)
                 .padding(12)

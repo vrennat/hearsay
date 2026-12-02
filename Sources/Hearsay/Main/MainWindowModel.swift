@@ -4,21 +4,20 @@ import Observation
 import SwiftUI
 
 /// State of the main "Hearsay" window: every meeting in the store, the sidebar search and selection,
-/// and the `MeetingModel` of the selected meeting (the detail pane is the old meeting window's view).
+/// and the `MeetingModel` of the selected meeting (or the Home Overview when `selection == nil`).
 @MainActor @Observable
 final class MainWindowModel {
     static let shared = MainWindowModel()
 
     private let log = HSLog("main-window")
     private(set) var meetings: [Meeting] = []
+    private(set) var pendingNamesCount = 0
     var search = ""
     var selection: String? { didSet { if selection != oldValue { selectionChanged() } } }
     private(set) var detail: MeetingModel?
-    /// Sidebar shown or hidden. Opening the window with nothing selected shows it again: without
-    /// it the window is an empty "No Meeting Selected" pane (Tanner).
     var columns: NavigationSplitViewVisibility = .all
-    /// The meeting a Delete to Trash confirmation is showing for.
     var pendingDelete: Meeting?
+    var pendingClearFailed = false
     /// `--preview-main` only: a seeded `recording` meeting stands in for a live session.
     var previewRecordingID: String?
 
@@ -28,9 +27,34 @@ final class MainWindowModel {
         MeetingList.groups(MeetingList.filter(meetings, query: search), recordingID: recordingID)
     }
 
+    var failedMeetings: [Meeting] {
+        meetings.filter { $0.status == .failed && !isBusy($0) }
+    }
+
+    var recentTranscribed: [Meeting] {
+        meetings
+            .filter { $0.status == .done && $0.id != recordingID }
+            .sorted { $0.startedAt > $1.startedAt }
+    }
+
     func refresh() {
-        meetings = AppModel.shared.store.loadAllMeetings()
+        let store = AppModel.shared.store
+        meetings = store.loadAllMeetings()
         if let s = selection, !meetings.contains(where: { $0.id == s }) { selection = nil }
+        let me = Prefs.userNameValue
+        Task.detached(priority: .utility) {
+            let count = NameReview.pending(store: store, me: me).count
+            await MainActor.run { MainWindowModel.shared.pendingNamesCount = count }
+        }
+    }
+
+    func selectInitialIfNeeded() {
+        guard selection == nil else { return }
+        if let liveID = recordingID {
+            select(liveID)
+        } else if let latest = recentTranscribed.first {
+            select(latest.id)
+        }
     }
 
     func select(_ id: String) {
@@ -40,19 +64,16 @@ final class MainWindowModel {
         detail?.reload()
     }
 
-    /// The processing queue finished a meeting, or something else rewrote it.
     func reload(_ id: String) {
         refresh()
         if detail?.id == id { detail?.reload() }
     }
 
-    /// Any recording start pauses playback; the recorded meeting's own detail drops its player.
     func recordingStarted(_ id: String) {
         detail?.recordingStarted(id)
         refresh()
     }
 
-    /// The Meetings folder changed: nothing selected belongs to the new store.
     func storeChanged() {
         selection = nil
         refresh()
@@ -92,6 +113,28 @@ final class MainWindowModel {
             log.error("Cannot move \(m.id) to the Trash: \(error)")
             NSSound.beep()
         }
+        try? IndexRenderer.reindex(store: store)
+        refresh()
+        AppModel.shared.refreshRecent()
+    }
+
+    /// Moves every non-busy failed meeting folder to the Trash in one pass.
+    func trashAllFailed() {
+        let targets = failedMeetings
+        guard !targets.isEmpty else { return }
+        let store = AppModel.shared.store
+        let targetIDs = Set(targets.map(\.id))
+        if let s = selection, targetIDs.contains(s) { selection = nil }
+        var trashed = 0
+        for m in targets {
+            do {
+                try FileManager.default.trashItem(at: store.folder(m.id), resultingItemURL: nil)
+                trashed += 1
+            } catch {
+                log.error("Cannot move failed meeting \(m.id) to Trash: \(error)")
+            }
+        }
+        log.info("Moved \(trashed) failed meeting(s) to the Trash")
         try? IndexRenderer.reindex(store: store)
         refresh()
         AppModel.shared.refreshRecent()

@@ -83,14 +83,14 @@ struct EncryptionSection: View {
     var body: some View {
         Section {
             Toggle(isOn: $encryptRecordings) {
-                Text("Encrypt recordings")
-                Text("Uses a key in your login Keychain.")
+                Text("Encrypt audio files")
+                Text("Stored with a key in your login Keychain.")
             }
-            .help("Encrypted after transcription; if the Keychain item is lost, the audio cannot be played")
+            .help("Encrypted after transcription; if the Keychain item is lost, audio cannot be played")
             .onChange(of: encryptRecordings) { _, on in AppModel.shared.setRecordingsEncrypted(on) }
             Toggle(isOn: Binding(get: { transcriptsOn }, set: { on in sheet = on ? .turnOn : .turnOff })) {
                 Text("Encrypt transcripts with a password")
-                Text("Agents need HEARSAY_PASSWORD to read them.")
+                Text("CLI commands use HEARSAY_PASSWORD when locked.")
             }
             .help("A lost password cannot be recovered")
             if transcriptsOn {
@@ -99,7 +99,7 @@ struct EncryptionSection: View {
         } header: {
             Text("Encryption")
         } footer: {
-            Text("Titles, dates and attendees stay readable so meetings can be found.")
+            Text("Titles, dates, and attendees remain searchable.")
         }
         .sheet(item: $sheet) { mode in
             PasswordSheet(mode: mode) { transcriptsOn = TranscriptVault.isEnabled(root: AppModel.shared.store.root); sheet = nil }

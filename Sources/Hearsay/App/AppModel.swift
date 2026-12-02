@@ -2,6 +2,7 @@ import AppKit
 import Foundation
 import HearsayCore
 import Observation
+import UniformTypeIdentifiers
 
 /// App-wide state. The notch pill, main window, live window, calendar and dictation hang off this.
 @MainActor @Observable
@@ -27,6 +28,28 @@ final class AppModel {
     private var idleUnloadTask: Task<Void, Never>?
 
     var isRecording: Bool { session != nil }
+    private(set) var micMuted: Bool = Prefs.micMutedOn
+    private(set) var callMuted: Bool = Prefs.callMutedOn
+
+    func setMicMuted(_ muted: Bool) {
+        micMuted = muted
+        Prefs.defaults.set(muted, forKey: Prefs.micMuted)
+        session?.setMicMuted(muted)
+    }
+
+    func toggleMicMute() {
+        setMicMuted(!micMuted)
+    }
+
+    func setCallMuted(_ muted: Bool) {
+        callMuted = muted
+        Prefs.defaults.set(muted, forKey: Prefs.callMuted)
+        session?.setCallMuted(muted)
+    }
+
+    func toggleCallMute() {
+        setCallMuted(!callMuted)
+    }
 
     /// Menu bar glyph: recording wins, then a held dictation key, then a meeting being transcribed.
     var menuBarState: MenuBarState {
@@ -125,7 +148,20 @@ final class AppModel {
         }
         do {
             let event = await RecordingUI.shared.willStart()
-            let s = try await RecordingSession.start(store: store, title: RecordingUI.title(for: event), sleepGuard: sleepGuard)
+            let startMicMuted = options.isTestInstance ? false : micMuted
+            let startCallMuted = options.isTestInstance ? false : callMuted
+            // If both streams were left muted while idle, unmute both so pressing Start Recording actually records.
+            if startMicMuted && startCallMuted {
+                setMicMuted(false)
+                setCallMuted(false)
+            }
+            let s = try await RecordingSession.start(
+                store: store,
+                title: RecordingUI.title(for: event),
+                sleepGuard: sleepGuard,
+                micMuted: options.isTestInstance ? false : micMuted,
+                callMuted: options.isTestInstance ? false : callMuted
+            )
             session = s
             MainWindowModel.shared.recordingStarted(s.meetingID)
             RecordingUI.shared.didStart(s, event: event)
@@ -253,6 +289,61 @@ final class AppModel {
 
     func reveal(_ meeting: Meeting) {
         NSWorkspace.shared.activateFileViewerSelecting([store.folder(meeting.id)])
+    }
+
+    @discardableResult
+    func copyTranscript(_ meeting: Meeting) -> Bool {
+        guard let text = (try? store.readText(meeting.id, "transcript.md"))
+                ?? (try? store.readText(meeting.id, MeetingStore.liveMarkdownFile)),
+              !text.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty else {
+            NSSound.beep()
+            return false
+        }
+        NSPasteboard.general.clearContents()
+        NSPasteboard.general.setString(text, forType: .string)
+        return true
+    }
+
+    func chooseAndImportAudio() {
+        let panel = NSOpenPanel()
+        panel.title = "Import Audio Recording"
+        panel.message = "Choose one or more audio or video recordings to transcribe locally."
+        panel.allowsMultipleSelection = true
+        panel.canChooseDirectories = false
+        panel.allowedContentTypes = [.audio, .movie, .mpeg4Movie, .quickTimeMovie]
+        AppWindows.willShow()
+        NSApp.activate()
+        guard panel.runModal() == .OK, !panel.urls.isEmpty else { return }
+        importAudioFiles(panel.urls)
+    }
+
+    @discardableResult
+    func importAudioFiles(_ urls: [URL]) -> [String] {
+        var imported: [String] = []
+        for url in urls where url.isFileURL {
+            do {
+                let id = try ImportPipeline.stage(audio: url, store: store)
+                imported.append(id)
+                queue.enqueue(id)
+                log.info("Imported \(url.lastPathComponent) as \(id)")
+            } catch {
+                log.error("Import failed for \(url.path): \(error)")
+                lastError = "Could not import \(url.lastPathComponent): \(error.localizedDescription)"
+            }
+        }
+        if let first = imported.first {
+            refreshRecent()
+            MainWindowController.shared.show()
+            MainWindowModel.shared.select(first)
+        }
+        return imported
+    }
+
+    static var defaultMicName: String? {
+        guard let dev = try? CA.defaultInputDevice(),
+              let name = CA.deviceName(dev)?.trimmingCharacters(in: .whitespacesAndNewlines),
+              !name.isEmpty else { return nil }
+        return name
     }
 
     func menuOpened() {

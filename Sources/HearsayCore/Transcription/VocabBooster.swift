@@ -72,6 +72,9 @@ public actor VocabBooster {
         for entry in glossary.entries {
             addTerm(entry.right, alias: entry.wrong)
         }
+        for standalone in glossary.terms {
+            addTerm(standalone)
+        }
         for raw in extraNames {
             let trimmed = raw.trimmingCharacters(in: .whitespacesAndNewlines)
             guard !trimmed.isEmpty else { continue }

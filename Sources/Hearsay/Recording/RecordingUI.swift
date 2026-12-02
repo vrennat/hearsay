@@ -71,15 +71,39 @@ final class RecordingUI {
         callSilentAnnounced = false
         Announce.post("Recording started: \(s.meeting.title). \(Consent.reminder)")
         if Prefs.notchPillOn {
-            let m = PillModel(levels: Self.liveLevels)
-            m.title = s.meeting.title
-            m.onStop = { AppModel.shared.stop(reason: "pill Stop") }
-            m.onKeepGoing = { RecordingUI.shared.clearEndPrompt() }
-            m.onPause = { AppModel.shared.session.map { $0.setPaused(!$0.isPaused) } }
-            pill = m
-            lastPillSecond = -1
-            NotchPillController.shared.show(model: m)
+            showRecordingPill(for: s)
         }
+    }
+
+    func notchPillSettingChanged() {
+        guard let s = AppModel.shared.session else { return }
+        if Prefs.notchPillOn {
+            if let pill {
+                let wantDB = Prefs.pillDecibelsOn
+                if pill.showDecibels != wantDB {
+                    pill.showDecibels = wantDB
+                    NotchPillController.shared.relayout()
+                }
+            } else {
+                showRecordingPill(for: s)
+            }
+        } else if pill != nil {
+            NotchPillController.shared.hide()
+            pill = nil
+        }
+    }
+
+    private func showRecordingPill(for s: RecordingSession) {
+        let m = PillModel(levels: Self.liveLevels)
+        m.title = s.meeting.title
+        m.elapsed = s.elapsed
+        m.paused = s.isPaused
+        m.onStop = { AppModel.shared.stop(reason: "pill Stop") }
+        m.onKeepGoing = { RecordingUI.shared.clearEndPrompt() }
+        m.onPause = { AppModel.shared.session.map { $0.setPaused(!$0.isPaused) } }
+        pill = m
+        lastPillSecond = Int(s.elapsed)
+        NotchPillController.shared.show(model: m)
     }
 
     /// From the session's 10 Hz tick.

@@ -10,7 +10,28 @@ import Testing
     bad line
     """)
 
-    @Test func parses() { #expect(g.entries.count == 3) }
+    @Test func parses() {
+        #expect(g.entries.count == 3)
+        #expect(g.terms == ["bad line"])
+    }
+
+    @Test func savesLoadsAndFeedsVocabBooster() throws {
+        let root = try TestSupport.tempRoot()
+        let raw = """
+        # Custom vocabulary
+        Sortformer
+        heer say => Hearsay
+        """
+        try Glossary.saveRawText(raw, root: root)
+        #expect(Glossary.loadRawText(root: root) == raw + "\n")
+        let loaded = Glossary.load(root: root)
+        #expect(loaded.terms == ["Sortformer"])
+        #expect(loaded.entries.count == 1)
+        let ctx = VocabBooster.context(glossary: loaded)
+        let texts = Set(ctx?.terms.map(\.text) ?? [])
+        #expect(texts.contains("Sortformer"))
+        #expect(texts.contains("Hearsay"))
+    }
 
     @Test func replacesWholeWordsIgnoringCase() {
         #expect(g.apply("I like hear say and Hear Say.") == "I like Hearsay and Hearsay.")

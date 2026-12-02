@@ -7,6 +7,7 @@ import SwiftUI
 struct MeetingView: View {
     @Bindable var model: MeetingModel
     @State private var search = ""
+    @State private var copiedTranscript = false
     @AppStorage("meetingInspectorShown") private var inspectorShown = true
     /// The pane's width. Below `inspectorFits` the inspector steps aside instead of forcing the split
     /// view wider, which shoved the sidebar off the window's edge when a meeting was selected.
@@ -59,6 +60,22 @@ struct MeetingView: View {
             // toggle into three groups instead of one long pill.
             ToolbarSpacer(.fixed, placement: .primaryAction)
             ToolbarItemGroup(placement: .primaryAction) {
+                Button {
+                    if AppModel.shared.copyTranscript(model.meeting) {
+                        copiedTranscript = true
+                        Task { @MainActor in
+                            try? await Task.sleep(for: .seconds(1.5))
+                            copiedTranscript = false
+                        }
+                    }
+                } label: {
+                    Label(copiedTranscript ? "Copied" : "Copy Transcript",
+                          systemImage: copiedTranscript ? "checkmark" : "doc.on.doc")
+                }
+                .keyboardShortcut("c", modifiers: [.command, .shift])
+                .disabled(model.lines.lines.isEmpty)
+                .help("Copy Markdown transcript to clipboard (⇧⌘C)")
+
                 Button { AppModel.shared.reveal(model.meeting) } label: {
                     Label("Show in Finder", systemImage: "folder")
                 }
@@ -215,7 +232,7 @@ struct SpeakerRowView: View {
                         Spacer(minLength: 4)
                         Button("Confirm", systemImage: "checkmark") { model.confirm(row.id) }
                             .controlSize(.small)
-                            .help("This name is right. Confirmed names help recognise this voice in other meetings.")
+                            .help("Confirm this speaker so Hearsay recognizes their voice in future meetings.")
                     }
                     .accessibilityElement(children: .contain)
                 }

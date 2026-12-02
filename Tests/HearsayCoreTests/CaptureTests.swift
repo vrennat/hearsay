@@ -255,6 +255,42 @@ import Testing
         }
     }
 
+    @Test func decibelReadoutSmoothsHoldsAndClassifiesZones() {
+        var r = DecibelReadout()
+        #expect(r.formatted == "— dB")
+        #expect(r.zone == .silent)
+
+        // Normal speech (-18 dBFS) latches immediately on entry.
+        r.step(rawDB: -18, at: 10.0)
+        #expect(r.displayedDB == -18)
+        #expect(r.zone == .ideal)
+        #expect(r.formatted == "−18 dB")
+
+        // Sub-250ms wobble stays steady instead of jittering digits.
+        r.step(rawDB: -22, at: 10.10)
+        #expect(r.displayedDB == -18)
+
+        // Loud spike (>= -5 dBFS) latches immediately into .hot without waiting 250ms.
+        r.step(rawDB: -2, at: 10.22)
+        r.step(rawDB: -2, at: 10.30)
+        #expect(r.zone == .hot)
+
+        // Short inter-word pause (< 1.0s) holds rather than flashing "— dB".
+        r.step(rawDB: -65, at: 10.60)
+        #expect(r.displayedDB != nil)
+
+        // Sustained silence (> 1.0s) returns cleanly to "— dB".
+        r.step(rawDB: -65, at: 11.40)
+        #expect(r.displayedDB == nil)
+        #expect(r.zone == .silent)
+        #expect(r.formatted == "— dB")
+
+        // Quiet talker zone (-36 dBFS).
+        r.step(rawDB: -36, at: 12.0)
+        #expect(r.zone == .quiet)
+        #expect(r.formatted == "−36 dB")
+    }
+
     // MARK: Launch options
 
     @Test func parsesTestInstanceArgs() {

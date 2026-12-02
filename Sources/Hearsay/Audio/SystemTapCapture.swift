@@ -34,6 +34,7 @@ final class SystemTapCapture {
     private var rateCheckPending = false
     private(set) var writer: CAFStreamWriter?
     private(set) var isRunning = false
+    private(set) var isMuted = false
     /// False in pure tap-only mode (default); true only if CoreAudio required a hardware subdevice fallback.
     private(set) var usesHardwareSubdevice = false
     private var stopped = false
@@ -49,15 +50,28 @@ final class SystemTapCapture {
         self.meetingStart = meetingStartHostTime
     }
 
-    func start() throws {
+    func start(muted: Bool = false) throws {
         stopped = false
-        try build()
+        isMuted = muted
+        if !muted { try build() }
         removeOutputListener = CA.listen(CA.system, kAudioHardwarePropertyDefaultOutputDevice) { [weak self] in
             guard let self else { return }
             self.outputChanged()
             // Watch the new device now, so the settle wait sees its own profile switch.
             if let output = try? CA.defaultOutputDevice() { self.watch(output) }
-            self.restart(reason: "default output device changed", after: 0.5)
+            if !self.isMuted { self.restart(reason: "default output device changed", after: 0.5) }
+        }
+    }
+
+    func setMuted(_ muted: Bool) {
+        guard !stopped, muted != isMuted else { return }
+        isMuted = muted
+        if muted {
+            _ = pause(reason: "call audio muted")
+        } else {
+            let token = generation.begin()
+            log.info("Unmuting call audio tap")
+            retry(token, attempt: 1)
         }
     }
 
@@ -71,15 +85,16 @@ final class SystemTapCapture {
 
     /// Rebuilds after `delay` unless a newer chain or `stop()` started meanwhile.
     func resume(_ token: RestartGeneration.Token, after delay: TimeInterval) {
+        guard !isMuted else { return }
         DispatchQueue.main.asyncAfter(deadline: .now() + delay) { [weak self] in self?.retry(token, attempt: 1) }
     }
 
     func restart(reason: String, after delay: TimeInterval) {
-        guard !stopped else { return }
+        guard !stopped, !isMuted else { return }
         resume(pause(reason: reason), after: delay)
     }
 
-    func isCurrent(_ token: RestartGeneration.Token) -> Bool { generation.isCurrent(token) && !stopped }
+    func isCurrent(_ token: RestartGeneration.Token) -> Bool { generation.isCurrent(token) && !stopped && !isMuted }
 
     private func retry(_ token: RestartGeneration.Token, attempt: Int, waitingSince: Double? = nil) {
         guard isCurrent(token) else { return }

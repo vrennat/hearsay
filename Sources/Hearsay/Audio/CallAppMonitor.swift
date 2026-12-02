@@ -47,7 +47,7 @@ final class CallAppMonitor {
         self.tracker = tracker
         callAppAudio = current.contains { !CallAppPolicy.isIgnored(bundleID: $0.bundleID, pid: $0.pid, ownPID: getpid()) }
         otherAppPlayingOutput = Self.anyOtherProcessRunningOutput(ownPID: getpid())
-        guard let pid = fresh.first, let proc = current.first(where: { $0.pid == pid }) else { return }
+        guard !tap.isMuted, let pid = fresh.first, let proc = current.first(where: { $0.pid == pid }) else { return }
         let name = proc.bundleID ?? "pid \(pid)"
         let again = proc.bundleID.map { known.contains($0.lowercased()) } == true || !tap.usesHardwareSubdevice
         let grace = tap.usesHardwareSubdevice ? CallAppPolicy.blockedGrace : CallAppPolicy.tapOnlyBlockedGrace

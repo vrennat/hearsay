@@ -18,6 +18,7 @@ final class MicCapture {
     private var watchedInput = AudioObjectID(kAudioObjectUnknown)
     private var lastInputChange: Double?
     private(set) var writer: CAFStreamWriter?
+    private(set) var isMuted = false
     private var stopped = false
     /// Called on the tap thread with (dBFS, host seconds).
     var onBuffer: (@Sendable (Float, Double) -> Void)?
@@ -31,21 +32,35 @@ final class MicCapture {
         self.meetingStart = meetingStartHostTime
     }
 
-    func start() throws {
+    func start(muted: Bool = false) throws {
         stopped = false
+        isMuted = muted
         if let input = try? CA.defaultInputDevice() { watch(input) }
-        try build()
+        if !muted { try build() }
         removeInputListener = CA.listen(CA.system, kAudioHardwarePropertyDefaultInputDevice) { [weak self] in
             guard let self else { return }
             self.inputChanged()
             if let input = try? CA.defaultInputDevice() { self.watch(input) }
-            self.restart(reason: "default input device changed")
+            if !self.isMuted { self.restart(reason: "default input device changed") }
+        }
+    }
+
+    func setMuted(_ muted: Bool) {
+        guard !stopped, muted != isMuted else { return }
+        isMuted = muted
+        let token = generation.begin()
+        if muted {
+            log.info("Mic muted")
+            teardown()
+        } else {
+            log.info("Mic unmuted")
+            retry(token, attempt: 1)
         }
     }
 
     /// Tears the engine down and rebuilds it once the input device has settled.
     func restart(reason: String) {
-        guard !stopped else { return }
+        guard !stopped, !isMuted else { return }
         let token = generation.begin()
         log.info("Rebuilding mic engine: \(reason)")
         teardown()
@@ -53,7 +68,7 @@ final class MicCapture {
     }
 
     private func retry(_ token: RestartGeneration.Token, attempt: Int, waitingSince: Double? = nil) {
-        guard generation.isCurrent(token), !stopped else { return }
+        guard generation.isCurrent(token), !stopped, !isMuted else { return }
         let now = ProcessInfo.processInfo.systemUptime
         let since = waitingSince ?? now
         let wait = OutputSettle.wait(now: now, lastChange: lastInputChange, waitingSince: since, quiet: 1.5, maxWait: 10)
