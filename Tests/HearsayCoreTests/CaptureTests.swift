@@ -162,6 +162,55 @@ import Testing
         #expect(t.poll([Self.proc(40, "us.zoom.xos", device: false)], now: 20) == [])  // not a new restart
     }
 
+    @Test func tapOnlyModeSkipsRoutineMicStartsAndRescuesStuckProcesses() {
+        var t = CallAppTracker(ownPID: 1, alreadyRunning: [])
+        let zoomOK = Self.proc(50, "us.zoom.xos", device: true)
+        #expect(t.poll([zoomOK], now: 0, pauseOnFreshStart: false) == [])
+        #expect(t.poll([zoomOK], now: 5, pauseOnFreshStart: false) == [])
+
+        let stuck = Self.proc(60, "net.birdup.ios", device: false)
+        #expect(t.poll([zoomOK, stuck], now: 10, pauseOnFreshStart: false) == [])
+        #expect(t.poll([zoomOK, stuck], now: 10 + CallAppPolicy.tapOnlyBlockedGrace - 0.2, pauseOnFreshStart: false) == [])
+        #expect(t.poll([zoomOK, stuck], now: 10 + CallAppPolicy.tapOnlyBlockedGrace, pauseOnFreshStart: false) == [60])
+        #expect(t.poll([zoomOK, stuck], now: 20, pauseOnFreshStart: false) == [])
+    }
+
+    @Test func idleCallTrackerPromptsDismissesAndSnoozes() {
+        var tracker = IdleCallTracker(ownPID: 99)
+        let helper = IdleCallPolicy.ActiveProc(pid: 10, bundleID: "com.openai.codex.helper", hasInputDevice: true)
+        let coreSpeech = IdleCallPolicy.ActiveProc(pid: 11, bundleID: "com.apple.corespeech", hasInputDevice: true)
+        #expect(tracker.poll([helper, coreSpeech], now: 0) == .none)
+        #expect(tracker.poll([helper, coreSpeech], now: 10) == .none)
+
+        let zoom = IdleCallPolicy.ActiveProc(pid: 42, bundleID: "us.zoom.xos", hasInputDevice: true)
+        #expect(tracker.poll([zoom], now: 20) == .none)
+        #expect(tracker.poll([zoom], now: 22.0) == .none)
+        #expect(tracker.poll([zoom], now: 22.6) == .prompt(family: "zoom", appName: "Zoom", pid: 42))
+        #expect(tracker.isPromptShowing)
+
+        #expect(tracker.poll([], now: 30) == .none)
+        #expect(tracker.poll([], now: 34.5) == .none)
+        #expect(tracker.poll([], now: 35.1) == .dismiss)
+        #expect(!tracker.isPromptShowing)
+
+        let meet = IdleCallPolicy.ActiveProc(pid: 88, bundleID: "com.google.Chrome.helper", hasInputDevice: true)
+        _ = tracker.poll([meet], now: 100)
+        #expect(tracker.poll([meet], now: 103) == .prompt(family: "chrome", appName: "Chrome", pid: 88))
+        tracker.snoozeActive(now: 104)
+        #expect(tracker.poll([meet], now: 110) == .none)
+        _ = tracker.poll([], now: 120)
+        _ = tracker.poll([meet], now: 130)
+        #expect(tracker.poll([meet], now: 135) == .none)
+        _ = tracker.poll([], now: 200)
+        _ = tracker.poll([], now: 246)
+        _ = tracker.poll([meet], now: 250)
+        #expect(tracker.poll([meet], now: 253) == .prompt(family: "chrome", appName: "Chrome", pid: 88))
+
+        #expect(IdleCallPolicy.cleanCallWindowTitle("Meet – abc-defg-hij - Google Chrome") == "Google Meet")
+        #expect(IdleCallPolicy.cleanCallWindowTitle("Meet – Product Architecture Review - Google Chrome") == "Product Architecture Review")
+        #expect(IdleCallPolicy.cleanCallWindowTitle("Huddle: #engineering — Slack") == "Huddle: #engineering")
+    }
+
     @Test func rebuildWaitsForTheOutputToSettle() {
         #expect(OutputSettle.wait(now: 10, lastChange: nil, waitingSince: 10) == 0)
         #expect(OutputSettle.wait(now: 10, lastChange: 9.5, waitingSince: 10) == 1.5)

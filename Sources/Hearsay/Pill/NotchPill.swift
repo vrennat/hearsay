@@ -9,15 +9,20 @@ final class PillModel {
     var elapsed: TimeInterval = 0
     var title = ""
     var warning = false
+    var warningLabel: String?
     var expanded = false
     var active = true
     /// "Meeting over?" reason while the end prompt is up; the pill stays expanded until it is answered.
     var endPrompt: String?
+    /// Idle call prompt label (e.g. `"Zoom · Record?"`); keeps the pill expanded with Record / Not now actions.
+    var callPrompt: String?
     /// Recording paused from the pill: the meter rests and the elapsed label says Paused.
     var paused = false
     @ObservationIgnored var onStop: () -> Void = {}
     @ObservationIgnored var onKeepGoing: () -> Void = {}
     @ObservationIgnored var onPause: () -> Void = {}
+    @ObservationIgnored var onRecordCall: () -> Void = {}
+    @ObservationIgnored var onDismissCall: () -> Void = {}
     @ObservationIgnored var onHover: (Bool) -> Void = { _ in }
     @ObservationIgnored let meter: MeterState
 
@@ -134,8 +139,8 @@ final class NotchPillController {
 
     func setExpanded(_ on: Bool) {
         guard let panel, let g = geometry, let model, model.expanded != on else { return }
-        // Hovering away must not hide an unanswered "Meeting over?".
-        if !on, model.endPrompt != nil { return }
+        // Hovering away must not hide an unanswered "Meeting over?" or "In a call — Record?".
+        if !on, model.endPrompt != nil || model.callPrompt != nil { return }
         model.expanded = on
         // Reduce Motion: jump to the new size instead of growing.
         guard !Announce.reduceMotion else {
@@ -185,7 +190,29 @@ struct NotchPillView: View {
             }
             if model.expanded {
                 HStack(spacing: 10) {
-                    if let reason = model.endPrompt {
+                    if let callPrompt = model.callPrompt {
+                        Text(callPrompt).font(.system(size: 12, weight: .semibold)).foregroundStyle(.white)
+                            .lineLimit(1).truncationMode(.middle)
+                            .accessibilityLabel("In a call: \(callPrompt)")
+                        Spacer(minLength: 4)
+                        Button(action: model.onDismissCall) {
+                            Text("Not now").font(.system(size: 11, weight: .semibold))
+                                .padding(.horizontal, 10).padding(.vertical, 3)
+                                .foregroundStyle(.white.opacity(0.8))
+                        }
+                        .buttonStyle(.plain)
+                        .help("Dismiss for this call")
+                        Button(action: model.onRecordCall) {
+                            Label("Record", systemImage: "record.circle.fill").labelStyle(.titleAndIcon)
+                                .font(.system(size: 11, weight: .semibold))
+                                .padding(.horizontal, 10).padding(.vertical, 3)
+                                .background(Color.red.opacity(0.85), in: Capsule())
+                                .foregroundStyle(.white)
+                        }
+                        .buttonStyle(.plain)
+                        .accessibilityLabel("Start Recording")
+                        .help("Start recording this call")
+                    } else if let reason = model.endPrompt {
                         Text("Meeting over?").font(.system(size: 12, weight: .semibold)).foregroundStyle(.white)
                             .lineLimit(1).fixedSize()
                             .help(reason)
@@ -204,7 +231,7 @@ struct NotchPillView: View {
                             .accessibilityLabel("Meeting: \(model.title)")
                         Spacer(minLength: 4)
                     }
-                    if model.endPrompt == nil {
+                    if model.callPrompt == nil, model.endPrompt == nil {
                         Button(action: model.onPause) {
                             Image(systemName: model.paused ? "play.fill" : "pause.fill")
                                 .font(.system(size: 11, weight: .semibold))
@@ -216,16 +243,18 @@ struct NotchPillView: View {
                         .accessibilityLabel(model.paused ? "Resume Recording" : "Pause Recording")
                         .help(model.paused ? "Resume recording" : "Pause recording: nothing is saved or transcribed until you resume, and the pause is cut out of the recording. macOS still shows the mic as in use.")
                     }
-                    Button(action: model.onStop) {
-                        Label("Stop", systemImage: "stop.fill").labelStyle(.titleAndIcon)
-                            .font(.system(size: 11, weight: .semibold))
-                            .padding(.horizontal, 10).padding(.vertical, 3)
-                            .background(Color.white.opacity(0.16), in: Capsule())
-                            .foregroundStyle(.white)
+                    if model.callPrompt == nil {
+                        Button(action: model.onStop) {
+                            Label("Stop", systemImage: "stop.fill").labelStyle(.titleAndIcon)
+                                .font(.system(size: 11, weight: .semibold))
+                                .padding(.horizontal, 10).padding(.vertical, 3)
+                                .background(Color.white.opacity(0.16), in: Capsule())
+                                .foregroundStyle(.white)
+                        }
+                        .buttonStyle(.plain)
+                        .accessibilityLabel("Stop Recording")
+                        .help("Stop recording and transcribe the meeting")
                     }
-                    .buttonStyle(.plain)
-                    .accessibilityLabel("Stop Recording")
-                    .help("Stop recording and transcribe the meeting")
                 }
                 .padding(.horizontal, 14)
                 .frame(height: PillGeometry.rowHeight)
@@ -257,26 +286,36 @@ struct NotchPillView: View {
 
     private var band: some View {
         HStack(spacing: 10) {
-            ElapsedLabel(elapsed: model.elapsed, warning: model.warning, reserveHours: false)
-            // Colour is never the only signal: with no mic audio the meter gives way to a symbol and text.
-            Group {
-                if model.paused {
-                    Label("Paused", systemImage: "pause.fill")
-                        .labelStyle(.titleAndIcon)
-                        .font(.system(size: 10, weight: .semibold)).foregroundStyle(.white.opacity(0.8))
-                        .lineLimit(1).fixedSize()
-                        .accessibilityLabel("Recording paused")
-                } else if model.warning {
-                    Label("No mic", systemImage: "mic.slash.fill")
-                        .labelStyle(.titleAndIcon)
-                        .font(.system(size: 10, weight: .semibold)).foregroundStyle(Color.orange)
-                        .lineLimit(1).fixedSize()
-                        .accessibilityLabel("No microphone audio")
-                } else {
-                    LevelMeter(state: model.meter, active: model.active)
+            if model.callPrompt != nil {
+                Label("In a call", systemImage: "phone.fill")
+                    .labelStyle(.titleAndIcon)
+                    .font(.system(size: 12, weight: .semibold))
+                    .foregroundStyle(Color.green)
+                    .lineLimit(1).fixedSize()
+                    .accessibilityLabel("In a call")
+            } else {
+                ElapsedLabel(elapsed: model.elapsed, warning: model.warning, reserveHours: false)
+                // Colour is never the only signal: with no mic audio the meter gives way to a symbol and text.
+                Group {
+                    if model.paused {
+                        Label("Paused", systemImage: "pause.fill")
+                            .labelStyle(.titleAndIcon)
+                            .font(.system(size: 10, weight: .semibold)).foregroundStyle(.white.opacity(0.8))
+                            .lineLimit(1).fixedSize()
+                            .accessibilityLabel("Recording paused")
+                    } else if model.warning {
+                        let isCallWarn = model.warningLabel == "No call"
+                        Label(model.warningLabel ?? "No mic", systemImage: isCallWarn ? "speaker.slash.fill" : "mic.slash.fill")
+                            .labelStyle(.titleAndIcon)
+                            .font(.system(size: 10, weight: .semibold)).foregroundStyle(Color.orange)
+                            .lineLimit(1).fixedSize()
+                            .accessibilityLabel(isCallWarn ? "No call audio" : "No microphone audio")
+                    } else {
+                        LevelMeter(state: model.meter, active: model.active)
+                    }
                 }
+                .frame(width: 46, height: max(10, geometry.bandHeight * 0.48))
             }
-            .frame(width: 46, height: max(10, geometry.bandHeight * 0.48))
         }
         .padding(.leading, geometry.hasNotch ? 12 : 0)
         .padding(.trailing, geometry.hasNotch ? 6 : 0)

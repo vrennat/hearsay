@@ -11,6 +11,7 @@ enum Prefs {
 
     static let cleanup = "cleanup"
     static let notchPill = "notchPill"
+    static let promptOnCall = "promptOnCall"
     static let userName = "userName"
     static let keepAudioDays = "keepAudioDays"
     static let keepTranscriptDays = "keepTranscriptDays"
@@ -30,6 +31,7 @@ enum Prefs {
     static var keepAudioDaysValue: Int { defaults.object(forKey: keepAudioDays) as? Int ?? defaultKeepAudioDays }
     static var keepTranscriptDaysValue: Int { defaults.object(forKey: keepTranscriptDays) as? Int ?? defaultKeepTranscriptDays }
     static var notchPillOn: Bool { defaults.object(forKey: notchPill) as? Bool ?? true }
+    static var promptOnCallOn: Bool { defaults.object(forKey: promptOnCall) as? Bool ?? true }
 
     static var cleanupOn: Bool { defaults.object(forKey: cleanup) as? Bool ?? true }
     static var dictationOn: Bool { defaults.bool(forKey: dictation) }

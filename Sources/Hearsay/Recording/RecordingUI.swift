@@ -16,18 +16,21 @@ final class RecordingUI {
     private var lastPillSecond = -1
     private var finishing: Task<Void, Never>?
     private var micSilentAnnounced = false
+    private var callSilentAnnounced = false
     private var wasPaused = false
 
     /// Launch: notification delegate and categories; `--preview-pill`.
     func install() {
         NotificationRouter.shared.install()
         EndWatch.registerCategory()
+        IdleCallDetector.registerCategory()
         PillPreview.startIfRequested()
         MenuPreview.startIfRequested()
     }
 
     /// Before the meeting folder exists: notification permission (first recording) and the calendar event.
     func willStart() async -> CalendarPick.Event? {
+        IdleCallDetector.shared.recordingWillStart()
         await finishing?.value
         if !askedNotifications, NotificationRouter.available, !AppModel.shared.options.isTestInstance {
             askedNotifications = true
@@ -36,10 +39,12 @@ final class RecordingUI {
         return await CalendarService.shared.lookup()
     }
 
-    /// Title for `RecordingLifecycle.begin`: the event's, else nil (date-time placeholder).
+    /// Title for `RecordingLifecycle.begin`: the event's, else active call window title via AX, else nil (date-time placeholder).
     static func title(for event: CalendarPick.Event?) -> String? {
-        guard let t = event?.title.trimmingCharacters(in: .whitespacesAndNewlines), !t.isEmpty else { return nil }
-        return t
+        if let t = event?.title.trimmingCharacters(in: .whitespacesAndNewlines), !t.isEmpty {
+            return t
+        }
+        return AXCallContext.activeCallFallbackTitle()
     }
 
     /// "Meeting over?" in the pill, beside the notification. Without the pill only the notification shows.
@@ -63,6 +68,7 @@ final class RecordingUI {
         endWatch.begin(meetingID: s.meetingID, startHost: s.startHostTime, calendarEnd: calendarEnd)
         LiveModel.shared.begin(meeting: s.meeting, store: s.store)
         micSilentAnnounced = false
+        callSilentAnnounced = false
         Announce.post("Recording started: \(s.meeting.title). \(Consent.reminder)")
         if Prefs.notchPillOn {
             let m = PillModel(levels: Self.liveLevels)
@@ -88,13 +94,22 @@ final class RecordingUI {
             if pill.paused != s.isPaused { pill.paused = s.isPaused }
             let sec = Int(s.elapsed)
             if sec != lastPillSecond { lastPillSecond = sec; pill.elapsed = s.elapsed }
-            let warn = s.warnings.contains(.micSilent)
+            let micWarn = s.warnings.contains(.micSilent)
+            let callWarn = s.warnings.contains(.callSilent)
+            let warn = micWarn || callWarn
+            let label = micWarn ? "No mic" : (callWarn ? "No call" : nil)
             if pill.warning != warn { pill.warning = warn }
+            if pill.warningLabel != label { pill.warningLabel = label }
         }
         let silent = s.warnings.contains(.micSilent)
         if silent != micSilentAnnounced {
             micSilentAnnounced = silent
             Announce.post(silent ? "Warning: no microphone audio for 10 seconds" : "Microphone audio is back")
+        }
+        let callSilent = s.warnings.contains(.callSilent)
+        if callSilent != callSilentAnnounced {
+            callSilentAnnounced = callSilent
+            Announce.post(callSilent ? "Warning: no call audio for 15 seconds" : "Call audio is back")
         }
     }
 

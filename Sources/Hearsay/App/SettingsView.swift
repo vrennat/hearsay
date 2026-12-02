@@ -148,6 +148,7 @@ struct GeneralPane: View {
 struct RecordingPane: View {
     @AppStorage(Prefs.cleanup, store: Prefs.defaults) private var cleanup = true
     @AppStorage(Prefs.notchPill, store: Prefs.defaults) private var notchPill = true
+    @AppStorage(Prefs.promptOnCall, store: Prefs.defaults) private var promptOnCall = true
 
     var body: some View {
         Form {
@@ -157,6 +158,12 @@ struct RecordingPane: View {
                     Text("Elapsed time and a level meter at the top of the screen, from the next recording.")
                 }
                 .help("Elapsed time and a level meter at the top of the screen, beside the notch on Macs that have one")
+                Toggle(isOn: $promptOnCall) {
+                    Text("Ask to record when a call starts")
+                    Text("Prompts in the pill and notifications when a call app uses your microphone.")
+                }
+                .onChange(of: promptOnCall) { _, _ in IdleCallDetector.shared.settingsChanged() }
+                .help("Prompts to start recording when Zoom, Meet, Slack, Teams or FaceTime uses your mic")
                 Toggle(isOn: $cleanup) {
                     Text("Clean up transcripts")
                     Text("Removes fillers and repeated words; transcript.raw.md keeps the original.")

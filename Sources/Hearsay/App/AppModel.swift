@@ -18,10 +18,13 @@ final class AppModel {
     private(set) var session: RecordingSession? { didSet { publishBusy() } }
     /// The panel and standard menu show this many recent meetings; the main window has the rest.
     static let recentLimit = 5
+    /// Idle delay before releasing ~1.8 GB of meeting/live CoreML weights back to macOS.
+    static let idleModelUnloadSeconds: TimeInterval = 180
     private(set) var recent: [Meeting] = []
     private(set) var lastError: String?
     private var starting = false
     private var launched = false
+    private var idleUnloadTask: Task<Void, Never>?
 
     var isRecording: Bool { session != nil }
 
@@ -38,7 +41,10 @@ final class AppModel {
         let store = MeetingStore(root: options.root ?? MeetingsFolder.resolveSaved())
         self.store = store
         self.queue = ProcessingQueue(store: store)
-        queue.onChange = { BusyMeetings.shared.set(AppModel.shared.busyMeetingIDs) }
+        queue.onChange = {
+            BusyMeetings.shared.set(AppModel.shared.busyMeetingIDs)
+            AppModel.shared.updateIdleModelLifecycle()
+        }
         queue.onFinished = { [weak self] id in
             // Retention first: with "Until transcribed" the audio goes now, and the reload sees it gone.
             self?.runRetentionNow {
@@ -72,6 +78,7 @@ final class AppModel {
             Notifier.requestAuthorization()
             LaunchChecks.postCrashReports()
             DictationController.shared.settingsChanged()
+            IdleCallDetector.shared.install()
             if !CommandLine.arguments.contains(where: { $0.hasPrefix("--preview") }) { Updater.start() }
         }
         sleepGuard.recoverAfterCrash()
@@ -111,7 +118,11 @@ final class AppModel {
     func startRecording() async -> Bool {
         guard session == nil, !starting else { return session != nil }
         starting = true
-        defer { starting = false }
+        updateIdleModelLifecycle()
+        defer {
+            starting = false
+            updateIdleModelLifecycle()
+        }
         do {
             let event = await RecordingUI.shared.willStart()
             let s = try await RecordingSession.start(store: store, title: RecordingUI.title(for: event), sleepGuard: sleepGuard)
@@ -133,6 +144,7 @@ final class AppModel {
         guard let s = session else { return }
         let m = s.stop(reason: reason)
         session = nil
+        IdleCallDetector.shared.snoozeCurrentCall()
         refreshRecent()
         // Queued after the live transcript's last save, so the pipeline reads its final names and lines.
         RecordingUI.shared.didStop(s) { [queue] in queue.enqueue(m.id) }
@@ -164,7 +176,26 @@ final class AppModel {
 
     /// Recording, processing or queued: retention leaves these alone.
     var busyMeetingIDs: Set<String> { queue.busy.union(session.map { [$0.meetingID] } ?? []) }
-    private func publishBusy() { BusyMeetings.shared.set(busyMeetingIDs) }
+    private func publishBusy() {
+        BusyMeetings.shared.set(busyMeetingIDs)
+        updateIdleModelLifecycle()
+    }
+
+    private func updateIdleModelLifecycle() {
+        idleUnloadTask?.cancel()
+        idleUnloadTask = nil
+        guard session == nil, !starting, queue.isIdle else { return }
+        let log = self.log
+        idleUnloadTask = Task { [weak self] in
+            try? await Task.sleep(for: .seconds(Self.idleModelUnloadSeconds))
+            guard !Task.isCancelled, let self, self.session == nil, !self.starting, self.queue.isIdle else { return }
+            await RecordingUI.shared.waitUntilFlushed()
+            guard !Task.isCancelled, self.session == nil, !self.starting, self.queue.isIdle else { return }
+            log.info("Idle for \(Int(Self.idleModelUnloadSeconds)) s: unloading meeting & live CoreML models")
+            await PipelineEngines.shared.unloadAll()
+            await LiveTranscriber.shared.unload()
+        }
+    }
 
     // MARK: Meetings folder
 

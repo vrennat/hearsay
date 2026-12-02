@@ -10,12 +10,14 @@ import Observation
 final class RecordingSession {
     enum Warning: Hashable {
         case micSilent
+        case callSilent
         case micFailed(String)
         case tapFailed(String)
 
         var text: String {
             switch self {
             case .micSilent: return "No mic audio for 10 s"
+            case .callSilent: return "No call audio for 15 s"
             case .micFailed(let e): return "Mic: \(e)"
             case .tapFailed(let e): return "Call audio: \(e)"
             }
@@ -23,6 +25,7 @@ final class RecordingSession {
     }
 
     static let micSilenceLimit: Double = 10
+    static let callSilenceLimit: Double = 15
 
     private let log = HSLog("session")
     let store: MeetingStore
@@ -52,6 +55,8 @@ final class RecordingSession {
     private let lock = RecordingLock()
     private var ticker: Timer?
     private var lastMicRetry: Double = 0
+    private var lastTapRetry: Double = 0
+    private var outputActiveSince: Double?
     private(set) var isStopped = false
     private let pauseGate = PauseGate()
     /// Paused from the pill: nothing is recorded or transcribed until resumed.
@@ -103,7 +108,14 @@ final class RecordingSession {
         mic.onBuffer = { db, t in box.record(.mic, db, t) }
         tap.onBuffer = { db, t in box.record(.system, db, t) }
         let feed = LiveFeed.shared
-        feed.begin(meetingID: meeting.id, store: store, startHost: startHost) { LiveModel.shared.update($0) }
+        feed.begin(
+            meetingID: meeting.id,
+            store: store,
+            startHost: startHost,
+            userName: meeting.me ?? Prefs.userNameValue,
+            onLines: { LiveModel.shared.update($0) },
+            onInferredNames: { LiveModel.shared.updateInferredNames($0) }
+        )
         mic.onPCM = { b, h in feed.push(.mic, b, hostTime: h) }
         tap.onPCM = { b, h in feed.push(.system, b, hostTime: h) }
         do { try mic.start() } catch {
@@ -135,7 +147,10 @@ final class RecordingSession {
 
         // Mic watchdog: no buffer for 10 s -> warn, notify once, retry every 10 s; clear on return.
         // Paused: no buffers on purpose. After a resume, count from the resume.
-        if isPaused { return }
+        if isPaused {
+            outputActiveSince = nil
+            return
+        }
         let sinceMic = now - max(m.lastBufferAt ?? HostClock.seconds(startHost), resumedAt ?? 0)
         if sinceMic >= Self.micSilenceLimit {
             if !warnings.contains(.micSilent) {
@@ -153,6 +168,36 @@ final class RecordingSession {
             warnings = warnings.filter { if case .micFailed = $0 { return false } else { return true } }
             log.info("Mic buffers are back")
             Notifier.remove(id: "mic-silent")
+        }
+
+        // System-tap watchdog: if another process is actively outputting audio (`kAudioProcessPropertyIsRunningOutput`)
+        // yet the tap has delivered zero buffers for 15 s, rebuild the tap and surface a warning until audio flows.
+        if callApps.otherAppPlayingOutput {
+            if outputActiveSince == nil { outputActiveSince = now }
+            let sinceTap = now - max(s.lastBufferAt ?? 0, outputActiveSince!, resumedAt ?? 0)
+            if sinceTap >= Self.callSilenceLimit {
+                if !warnings.contains(.callSilent) {
+                    warnings.insert(.callSilent)
+                    log.error("Other app playing output, but no tap buffer for \(Int(sinceTap)) s")
+                    Notifier.post(id: "call-silent", title: "Hearsay is not hearing call audio",
+                                  body: "Audio is playing, but no system audio reached Hearsay for 15 seconds. Reconnecting.")
+                }
+                if now - lastTapRetry >= Self.callSilenceLimit {
+                    lastTapRetry = now
+                    tap.restart(reason: "output active with no tap buffer for \(Int(sinceTap)) s", after: 0.5)
+                }
+            } else if warnings.contains(.callSilent) {
+                warnings.remove(.callSilent)
+                warnings = warnings.filter { if case .tapFailed = $0 { return false } else { return true } }
+                log.info("System tap buffers are back")
+                Notifier.remove(id: "call-silent")
+            }
+        } else {
+            outputActiveSince = nil
+            if warnings.contains(.callSilent) {
+                warnings.remove(.callSilent)
+                Notifier.remove(id: "call-silent")
+            }
         }
     }
 
