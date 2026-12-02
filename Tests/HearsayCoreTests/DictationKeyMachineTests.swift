@@ -51,4 +51,53 @@ final class DictationKeyMachineTests: XCTestCase {
         XCTAssertEqual(run([.keyDown(at: 0), .keyUp(at: 1), .keyDown(at: 2), .keyUp(at: 2.05)]).0,
                        [.start, .finish, .start, .none])
     }
+
+    func testDictationFormattingContextSpacingAndMidSentenceCasing() {
+        // Unknown AX context leaves text trimmed as-is.
+        XCTAssertEqual(DictationFormatting.format("  Sounds good. ", beforeCursor: nil, afterCursor: nil), "Sounds good.")
+        // Empty field keeps sentence case and adds no extra spaces.
+        XCTAssertEqual(DictationFormatting.format("Sounds good.", beforeCursor: "", afterCursor: ""), "Sounds good.")
+        // Missing space after sentence-ending punctuation prepends space and keeps capital initial.
+        XCTAssertEqual(DictationFormatting.format("Let's ship it.", beforeCursor: "Done.", afterCursor: ""), " Let's ship it.")
+        // Mid-sentence after comma + space lowercases ordinary leading words without double-spacing.
+        XCTAssertEqual(DictationFormatting.format("Can we bundle all of them?", beforeCursor: "Hey Alex, ", afterCursor: ""),
+                       "can we bundle all of them?")
+        // Preserves "I", contractions, acronyms, and protected proper nouns mid-sentence.
+        XCTAssertEqual(DictationFormatting.format("I'm ready to test.", beforeCursor: "Honestly, ", afterCursor: ""),
+                       "I'm ready to test.")
+        XCTAssertEqual(DictationFormatting.format("API keys are set.", beforeCursor: "Check that ", afterCursor: ""),
+                       "API keys are set.")
+        XCTAssertEqual(
+            DictationFormatting.format("Hearsay looks great.", beforeCursor: "I think ", afterCursor: "", protectedTerms: ["Hearsay"]),
+            "Hearsay looks great."
+        )
+        // Mid-line insertion before existing lowercase continuation strips single trailing period and spaces cleanly.
+        XCTAssertEqual(
+            DictationFormatting.format("Right now.", beforeCursor: "Let's ship this ", afterCursor: "before dinner."),
+            "right now "
+        )
+        // Newline starts a fresh sentence even without punctuation on the previous line.
+        XCTAssertEqual(DictationFormatting.format("First item.", beforeCursor: "Agenda\n", afterCursor: ""), "First item.")
+    }
+
+    func testVocabBoosterBuildsCanonicalTermsAndAliases() {
+        let glossary = Glossary(text: """
+            heer say => Hearsay
+            sort former => Sortformer
+            ab => XY
+            """)
+        let ctx = VocabBooster.context(
+            glossary: glossary,
+            extraNames: ["Priya Ortiz", "alex.chen@example.com", "Hearsay"]
+        )
+        XCTAssertNotNil(ctx)
+        let byText = Dictionary(uniqueKeysWithValues: (ctx?.terms ?? []).map { ($0.text, $0.aliases ?? []) })
+        XCTAssertEqual(byText["Hearsay"], ["heer say"])
+        XCTAssertEqual(byText["Sortformer"], ["sort former"])
+        XCTAssertNil(byText["XY"])  // < 3 letters skipped
+        XCTAssertNotNil(byText["Priya Ortiz"])
+        XCTAssertNotNil(byText["Priya"])
+        XCTAssertNotNil(byText["Ortiz"])
+        XCTAssertNotNil(byText["Alex"])
+    }
 }
