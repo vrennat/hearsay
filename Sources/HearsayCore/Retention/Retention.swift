@@ -1,6 +1,5 @@
 import AVFoundation
 import Foundation
-import UniformTypeIdentifiers
 
 /// Storage retention (spec, Retention). Decided by `startedAt` age; 0 days means forever and
 /// `RetentionPlan.untilTranscribed` (-1, chosen in Settings) waits for a completed, readable transcript.
@@ -97,41 +96,16 @@ public struct RetentionPlan: Sendable, Equatable {
 
 public enum Retention {
     private static let log = HearsayCore.logger("retention")
-    // Recognize common recording and import formats even when type lookup is unavailable.
-    private static let captureExtensions: Set<String> = [
-        "aac", "ac3", "aif", "aifc", "aiff", "amr", "au", "caf", "flac",
-        "m4a", "m4b", "m4p", "m4v", "mov", "mp3", "mp4", "mpeg", "mpg",
-        "oga", "ogg", "opus", "snd", "wav", "wave", "wma",
-    ]
-
-    private static func unsealedURL(_ file: URL) -> URL {
-        EncryptedFile.isEncrypted(file) ? file.deletingPathExtension() : file
-    }
 
     private static func containsUnlistedCapture(in audio: URL, streams: [AudioStream]) throws -> Bool {
-        let listedStems = Set(streams.map { stream in
-            unsealedURL(URL(fileURLWithPath: stream.file, isDirectory: false)).deletingPathExtension().lastPathComponent
-        })
-        let files = try FileManager.default.contentsOfDirectory(at: audio, includingPropertiesForKeys: [.isDirectoryKey])
+        let listed = Set(streams.map(\.file))
+        let files = try FileManager.default.contentsOfDirectory(at: audio, includingPropertiesForKeys: [.isRegularFileKey])
         return try files.contains { file in
-            let unsealed = unsealedURL(file)
-            let stem = unsealed.deletingPathExtension().lastPathComponent
-            guard stem == "mic" || stem == "system", !listedStems.contains(stem) else { return false }
-            let ext = unsealed.pathExtension.lowercased()
-            guard !ext.isEmpty, try file.resourceValues(forKeys: [.isDirectoryKey]).isDirectory != true else {
-                return false
-            }
-            // Only a readable capture with zero frames can be treated as empty.
-            if !EncryptedFile.isEncrypted(file), let capture = try? AVAudioFile(forReading: file) {
-                return capture.length != 0
-            }
-            if captureExtensions.contains(ext) { return true }
-            if let type = UTType(filenameExtension: ext), type.conforms(to: .audiovisualContent) { return true }
-            // A sealed capture can have an extension this Mac does not recognize.
-            guard EncryptedFile.isEncrypted(file) else { return false }
-            let handle = try FileHandle(forReadingFrom: file)
-            defer { try? handle.close() }
-            return try handle.read(upToCount: EncryptedFile.magic.count) == EncryptedFile.magic
+            guard try file.resourceValues(forKeys: [.isRegularFileKey]).isRegularFile == true else { return true }
+            guard !listed.contains("audio/\(file.lastPathComponent)") else { return false }
+            // Only a readable, zero-frame capture is safe to discard alongside the listed streams.
+            guard !EncryptedFile.isEncrypted(file), let capture = try? AVAudioFile(forReading: file) else { return true }
+            return capture.length != 0
         }
     }
 

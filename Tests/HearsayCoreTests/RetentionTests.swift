@@ -148,8 +148,9 @@ final class RetentionTests: XCTestCase {
         XCTAssertTrue(FileManager.default.fileExists(atPath: audio.path))
     }
 
-    func testApplyKeepsUnlistedCapturesWithFramesButIgnoresHeaderOnly() throws {
-        for name in ["system.caf", "system.caf.enc", "system.aiff", "system.aiff.enc", "system.bwf.enc"] {
+    func testApplyKeepsUnlistedCapturesWithFrames() throws {
+        for name in ["mic.caf", "backup.caf", "system.caf", "system.caf.enc", "system.aiff",
+                     "system.aiff.enc", "system.bwf.enc"] {
             let id = "unlisted-\(name)"
             let (store, audio) = try savedMeeting(id)
             let plan = RetentionPlan.make(store: store, now: now, keepAudioDays: 30, keepTranscriptDays: 0)
@@ -173,17 +174,40 @@ final class RetentionTests: XCTestCase {
             let original = try Data(contentsOf: unlisted)
             XCTAssertEqual(Retention.apply(plan, store: store, now: now), [], name)
             XCTAssertEqual(try? Data(contentsOf: unlisted), original, name)
+            XCTAssertTrue(FileManager.default.fileExists(atPath: audio.appendingPathComponent("mic.m4a").path), name)
             let saved = try store.loadMeeting(id)
             XCTAssertEqual(saved.streams, meeting(id, daysAgo: 40).streams, name)
             XCTAssertNil(saved.audioRemovedAt, name)
         }
+    }
+
+    func testApplyKeepsUnreadableOrUnclassifiableUnlistedFiles() throws {
+        // Some systems register BWF as audio. Exercise an unknown extension there too.
+        for name in ["system.bwf", "system.bwf.enc", "system.unknownformat", "system.unknownformat.enc",
+                     "mic.m4a.enc", "unknown", "system.txt"] {
+            let id = "damaged-\(name)"
+            let (store, audio) = try savedMeeting(id)
+            try writeCapture(audio.appendingPathComponent("system.caf"), frames: 0)
+            let unlisted = audio.appendingPathComponent(name)
+            let damaged = Data("truncated".utf8)
+            try damaged.write(to: unlisted)
+            XCTAssertThrowsError(try AVAudioFile(forReading: unlisted), name)
+            let plan = RetentionPlan.make(store: store, now: now, keepAudioDays: 30, keepTranscriptDays: 0)
+            XCTAssertEqual(plan.items.map(\.action), [.removeAudio], name)
+            XCTAssertEqual(Retention.apply(plan, store: store, now: now), [], name)
+            XCTAssertEqual(try? Data(contentsOf: unlisted), damaged, name)
+            let saved = try store.loadMeeting(id)
+            XCTAssertEqual(saved.streams, meeting(id, daysAgo: 40).streams, name)
+            XCTAssertNil(saved.audioRemovedAt, name)
+        }
+    }
+
+    func testApplyIgnoresReadableZeroFrameCapture() throws {
         let id = "header-only"
         let (store, audio) = try savedMeeting(id)
         let header = audio.appendingPathComponent("system.caf")
         try writeCapture(header, frames: 0)
         XCTAssertEqual(try AVAudioFile(forReading: header).length, 0)
-        try writeCapture(audio.appendingPathComponent("mic.caf"), frames: 160)
-        try Data("notes".utf8).write(to: audio.appendingPathComponent("system.txt"))
         let plan = RetentionPlan.make(store: store, now: now, keepAudioDays: 30, keepTranscriptDays: 0)
         XCTAssertEqual(Retention.apply(plan, store: store, now: now), [id])
         XCTAssertFalse(FileManager.default.fileExists(atPath: audio.path))
