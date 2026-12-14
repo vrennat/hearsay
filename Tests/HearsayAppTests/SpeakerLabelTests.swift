@@ -21,6 +21,11 @@ final class SpeakerLabelTests: XCTestCase {
 
         XCTAssertEqual(model.speakerLabel("mic-1"), "Alice")
         XCTAssertEqual(model.speakerLabel("sys-1"), "Bob ?")
+
+        // Confirm Names writes from its own window; the open meeting catches up on refresh.
+        try NameReview.confirm([.init(meetingID: meeting.id, speaker: "sys-1")], name: "Bob", store: store)
+        model.refreshNames()
+        XCTAssertEqual(model.speakerLabel("sys-1"), "Bob")
     }
 
     @MainActor

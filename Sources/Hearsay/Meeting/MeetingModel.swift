@@ -80,6 +80,14 @@ final class MeetingModel {
         updatePlayer()
     }
 
+    /// Re-reads names and their confirmation after a change made in another window. One file and no
+    /// library scan, because capture recovery shares this thread.
+    func refreshNames() {
+        guard let m = try? store.loadMeeting(id) else { return }
+        meeting = m
+        speakers = makeSpeakers()
+    }
+
     private func makeSpeakers() -> [SpeakerRow] {
         if let transcript {
             return SpeakerSummary.summarize(transcript, names: meeting.speakerNames)
