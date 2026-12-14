@@ -39,6 +39,9 @@ final class ConfirmNamesModel {
             self.error = "Could not confirm \(p.name): \(error)"
             log.error("Confirm \(p.name): \(error)")
         }
+        if let open = MainWindowModel.shared.detail, p.entries.contains(where: { $0.meetingID == open.id }) {
+            open.refreshNames()
+        }
         reload()
     }
 }
