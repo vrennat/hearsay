@@ -30,10 +30,12 @@ public enum RecordingLifecycle {
 
     /// The single stop write: `recorded`, `endedAt`, the streams that got audio.
     public static func finish(_ meeting: Meeting, store: MeetingStore, endedAt: Date, streams: [AudioStream],
-                              error: String? = nil) throws -> Meeting {
+                              error: String? = nil, titleDraft: String? = nil) throws -> Meeting {
         var m = meeting
-        // The title is the one thing in `meeting.json` the app lets you edit while recording.
-        if let saved = try? store.loadMeeting(meeting.id), saved.titleEditedByUser, !saved.title.isEmpty {
+        // An unsubmitted edit takes precedence over an earlier Return or CLI rename.
+        if let titleDraft, !titleDraft.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
+            MeetingEdits.applyUserTitle(titleDraft, to: &m)
+        } else if let saved = try? store.loadMeeting(meeting.id), saved.titleEditedByUser, !saved.title.isEmpty {
             m.title = saved.title
             m.titleEditedByUser = true
         }

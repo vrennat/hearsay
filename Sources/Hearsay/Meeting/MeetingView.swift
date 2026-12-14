@@ -103,14 +103,18 @@ struct MeetingView: View {
 
 struct MeetingHeader: View {
     let model: MeetingModel
-    @State private var title = ""
+
+    var titleBinding: Binding<String> {
+        Binding(get: { model.titleDraft.text ?? model.meeting.title },
+                set: { model.titleDraft.text = $0 == model.meeting.title ? nil : $0 })
+    }
 
     var body: some View {
         VStack(alignment: .leading, spacing: 6) {
             HStack {
-                TextField("Title", text: $title)
+                TextField("Title", text: titleBinding)
                     .textFieldStyle(.plain).font(.title2.weight(.semibold))
-                    .onSubmit { model.setTitle(title) }
+                    .onSubmit { model.setTitle(titleBinding.wrappedValue) }
                     .accessibilityLabel("Meeting title")
                     .help("Edit the title and press Return to save")
                 Spacer()
@@ -137,8 +141,6 @@ struct MeetingHeader: View {
                 Label(e, systemImage: "exclamationmark.triangle.fill").font(.caption).foregroundStyle(.red)
             }
         }
-        .onAppear { title = model.meeting.title }
-        .onChange(of: model.meeting.title) { _, t in title = t }
     }
 }
 

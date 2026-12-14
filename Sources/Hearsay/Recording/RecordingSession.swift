@@ -30,6 +30,7 @@ final class RecordingSession {
     private let log = HSLog("session")
     let store: MeetingStore
     private(set) var meeting: Meeting
+    let titleDraft = MeetingTitleDraft()
     var meetingID: String { meeting.id }
     let startedAt: Date
     private let startHost: UInt64
@@ -112,8 +113,8 @@ final class RecordingSession {
         Announce.post(muted ? "Call audio muted" : "Call audio unmuted")
     }
 
-    private init(store: MeetingStore, meeting: Meeting, startHost: UInt64, sleepGuard: SleepGuard,
-                 micMuted: Bool, callMuted: Bool) {
+    init(store: MeetingStore, meeting: Meeting, startHost: UInt64, sleepGuard: SleepGuard,
+         micMuted: Bool, callMuted: Bool) {
         self.store = store
         self.meeting = meeting
         self.startedAt = meeting.startedAt
@@ -267,7 +268,8 @@ final class RecordingSession {
                  + streams.map { "\($0.kind.rawValue) offset \(String(format: "%.3f", $0.startOffset)) s @ \($0.sampleRate ?? 0) Hz x \($0.channels ?? 0)" }.joined(separator: ", "))
         do {
             meeting = try RecordingLifecycle.finish(meeting, store: store, endedAt: Date(), streams: streams,
-                                                    error: streams.isEmpty ? "no audio captured" : nil)
+                                                    error: streams.isEmpty ? "no audio captured" : nil,
+                                                    titleDraft: titleDraft.text)
         } catch {
             log.error("Could not write meeting.json at stop: \(error)")
         }

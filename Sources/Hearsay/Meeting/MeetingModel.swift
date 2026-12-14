@@ -3,6 +3,12 @@ import Foundation
 import HearsayCore
 import Observation
 
+/// The session holds the live draft even if the user selects another meeting before stopping.
+@MainActor @Observable
+final class MeetingTitleDraft {
+    var text: String?
+}
+
 /// Everything the meeting window shows for one meeting, reloaded from disk after every edit and after
 /// the processing queue finishes it.
 @MainActor @Observable
@@ -17,6 +23,7 @@ final class MeetingModel {
 
     private let log = HSLog("meeting-window")
     let id: String
+    let titleDraft: MeetingTitleDraft
     private(set) var store: MeetingStore
     private(set) var meeting: Meeting
     private(set) var transcript: Transcript?
@@ -33,7 +40,12 @@ final class MeetingModel {
     @ObservationIgnored private var summaryTask: Task<Void, Never>?
     @ObservationIgnored private var summarizedAt: Date?
 
-    init(meeting: Meeting, store: MeetingStore) {
+    init(meeting: Meeting, store: MeetingStore, session: RecordingSession? = nil) {
+        if let session, session.meetingID == meeting.id {
+            titleDraft = session.titleDraft
+        } else {
+            titleDraft = MeetingTitleDraft()
+        }
         self.id = meeting.id
         self.store = store
         self.meeting = meeting
@@ -123,6 +135,7 @@ final class MeetingModel {
     func setTitle(_ title: String) {
         do {
             try MeetingEdits.setTitle(id: id, title: title, store: store)
+            titleDraft.text = nil
             editError = nil
             log.info("Title of \(id) set (\(title.count) chars)")
         } catch {
@@ -246,6 +259,13 @@ final class MeetingModel {
     func recordingStarted(_ meetingID: String) {
         player?.pause()
         if meetingID == id { player?.tearDown(); player = nil }
+    }
+
+    /// Show the committed title immediately, before transcription finishes and reloads the detail.
+    func recordingStopped(_ stopped: Meeting) {
+        guard stopped.id == id, stopped.status == .recorded else { return }
+        meeting = stopped
+        titleDraft.text = nil
     }
 
     func close() {

@@ -320,6 +320,16 @@ import Testing
         #expect(done.streams[1].startOffset == 3.5)
     }
 
+    @Test func stopCommitsUnsubmittedTitle() throws {
+        let store = MeetingStore(root: try TestSupport.tempRoot())
+        let m = try RecordingLifecycle.begin(store: store, startedAt: Date(), title: "Original title")
+        let stopped = try RecordingLifecycle.finish(m, store: store, endedAt: Date(), streams: [],
+                                                    titleDraft: "Typed without Return")
+        #expect(stopped.title == "Typed without Return")
+        #expect(stopped.titleEditedByUser)
+        #expect(try store.loadMeeting(m.id) == stopped)
+    }
+
     @Test func stopPreservesATitleEditedDuringCapture() throws {
         let store = MeetingStore(root: try TestSupport.tempRoot())
         let m = try RecordingLifecycle.begin(store: store, startedAt: Date(), title: "Original title")
@@ -328,6 +338,18 @@ import Testing
         let stopped = try RecordingLifecycle.finish(m, store: store, endedAt: Date(), streams: [])
         #expect(stopped.title == "Edited title")
         #expect(stopped.titleEditedByUser)
+        #expect(try store.loadMeeting(m.id) == stopped)
+    }
+
+    @Test(arguments: ["Final draft", "  "])
+    func stopOnlyOverridesAnEarlierSaveWithANonblankDraft(_ draft: String) throws {
+        let store = MeetingStore(root: try TestSupport.tempRoot())
+        let m = try RecordingLifecycle.begin(store: store, startedAt: Date(), title: "Original title")
+        try MeetingEdits.setTitle(id: m.id, title: "Earlier save", store: store)
+
+        let stopped = try RecordingLifecycle.finish(m, store: store, endedAt: Date(), streams: [],
+                                                    titleDraft: draft)
+        #expect(stopped.title == (draft == "  " ? "Earlier save" : "Final draft"))
         #expect(try store.loadMeeting(m.id) == stopped)
     }
 

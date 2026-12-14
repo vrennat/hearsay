@@ -77,15 +77,20 @@ public enum MeetingEdits {
         }
     }
 
+    /// Shared by explicit title edits and the single metadata write at Stop.
+    static func applyUserTitle(_ title: String, to meeting: inout Meeting) {
+        meeting.title = title
+        meeting.title = Titler.title(for: meeting)
+        meeting.titleEditedByUser = true
+    }
+
     /// Sets the title the user typed (a placeholder becomes the date-time title), marks it
     /// `titleEditedByUser` so the on-device titler never replaces it, saves, re-renders and reindexes.
     /// The folder name never changes.
     @discardableResult
     public static func setTitle(id: String, title: String, store: MeetingStore) throws -> String {
         var m = try store.loadMeeting(id)
-        m.title = title
-        m.title = Titler.title(for: m)
-        m.titleEditedByUser = true
+        applyUserTitle(title, to: &m)
         try store.saveMeeting(m)
         try IndexRenderer.reindex(store: store)
         return m.title
