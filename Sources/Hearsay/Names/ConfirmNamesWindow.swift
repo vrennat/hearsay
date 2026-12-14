@@ -39,8 +39,11 @@ final class ConfirmNamesModel {
             self.error = "Could not confirm \(p.name): \(error)"
             log.error("Confirm \(p.name): \(error)")
         }
-        // The open meeting shows these names, so it has to re-read them.
-        for e in p.entries { MainWindowModel.shared.reload(e.meetingID) }
+        // The open meeting shows these names, so it re-reads them. Once, and without rescanning the
+        // library: capture recovery shares this thread.
+        if let open = MainWindowModel.shared.detail, p.entries.contains(where: { $0.meetingID == open.id }) {
+            open.reload()
+        }
         reload()
     }
 }
