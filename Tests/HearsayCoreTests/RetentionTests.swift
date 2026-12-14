@@ -128,13 +128,16 @@ final class RetentionTests: XCTestCase {
         XCTAssertEqual(plan(inputs, audio: 30, transcript: 0).items, [])
         XCTAssertEqual(plan(inputs, audio: 0, transcript: 365).items.map(\.id), ["before-2000"])
         let transcribed = plan(inputs, audio: RetentionPlan.untilTranscribed, transcript: 0)
-        XCTAssertEqual(transcribed.items.map(\.id), ["missing", "before-2000", "future"])
-        XCTAssertEqual(transcribed.items.map(\.action), [.removeAudio, .removeAudio, .removeAudio])
+        XCTAssertEqual(transcribed.items.map(\.id), ["future"])
+        XCTAssertEqual(transcribed.items.map(\.action), [.removeAudio])
 
         var boundary = tooEarly
         boundary.startedAt = TestSupport.date("2000-01-01T00:00:00Z")
         let atCutoff = plan([.init(meeting: boundary, hasTranscript: true)], transcript: 0)
         XCTAssertEqual(atCutoff.items.map(\.action), [.removeAudio])
+
+        let immediate = plan([.init(meeting: boundary, hasTranscript: true)], audio: RetentionPlan.untilTranscribed, transcript: 0)
+        XCTAssertEqual(immediate.items.map(\.action), [.removeAudio])
 
         for changedDate in [tooEarly.startedAt, future.startedAt, now.addingTimeInterval(-86_400)] {
             let id = "date-changed"
@@ -148,7 +151,9 @@ final class RetentionTests: XCTestCase {
             try store.saveMeeting(changed)
             XCTAssertEqual(Retention.apply(agePlan, store: store, now: now), [])
             XCTAssertTrue(FileManager.default.fileExists(atPath: audio.path))
-            XCTAssertEqual(Retention.apply(untilPlan, store: store, now: now), [id])
+            let protected = changedDate == tooEarly.startedAt
+            XCTAssertEqual(Retention.apply(untilPlan, store: store, now: now), protected ? [] : [id])
+            XCTAssertEqual(FileManager.default.fileExists(atPath: audio.path), protected)
         }
     }
 

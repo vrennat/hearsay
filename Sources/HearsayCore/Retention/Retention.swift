@@ -25,9 +25,9 @@ public struct RetentionSkip: Sendable, Equatable {
 }
 
 public struct RetentionPlan: Sendable, Equatable {
-    /// `keepAudioDays` value: delete audio once the meeting is transcribed, whatever its age.
+    /// `keepAudioDays` value: delete audio once the meeting is transcribed, unless its start predates 2000.
     public static let untilTranscribed = -1
-    private static let earliestAudioStart = Date(timeIntervalSince1970: 946_684_800) // 2000-01-01 UTC
+    fileprivate static let earliestAudioStart = Date(timeIntervalSince1970: 946_684_800) // 2000-01-01 UTC
 
     public var items: [RetentionItem] = []
     public var skipped: [RetentionSkip] = []
@@ -49,7 +49,9 @@ public struct RetentionPlan: Sendable, Equatable {
             let audioAge = ageDays(m.startedAt, now: now, for: .removeAudio)
             let untilTranscribed = keepAudioDays == Self.untilTranscribed
             let pastTranscript = keepTranscriptDays > 0 && transcriptAge > Double(keepTranscriptDays)
-            let pastAudio = untilTranscribed || (keepAudioDays > 0 && audioAge > Double(keepAudioDays))
+            let pastAudio = untilTranscribed
+                ? m.startedAt >= earliestAudioStart
+                : keepAudioDays > 0 && audioAge > Double(keepAudioDays)
             guard pastTranscript || pastAudio else { continue }
             if m.status == .recording || m.status == .processing || queued.contains(m.id) {
                 plan.skipped.append(RetentionSkip(id: m.id, reason: .busy)); continue
@@ -148,7 +150,8 @@ public enum Retention {
                 case .trash:
                     try fm.trashItem(at: folder, resultingItemURL: nil)
                 case .removeAudio:
-                    guard m.status == .done, canSaveRemoval(for: m, at: now) else { continue }
+                    guard m.status == .done, m.startedAt >= RetentionPlan.earliestAudioStart,
+                          canSaveRemoval(for: m, at: now) else { continue }
                     let audio = folder.appendingPathComponent("audio", isDirectory: true)
                     let hasAudio = fm.fileExists(atPath: audio.path)
                     if hasAudio, try containsUnlistedCapture(in: audio, streams: m.streams) {
