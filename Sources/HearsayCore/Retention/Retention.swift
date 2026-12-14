@@ -27,7 +27,7 @@ public struct RetentionSkip: Sendable, Equatable {
 public struct RetentionPlan: Sendable, Equatable {
     /// `keepAudioDays` value: delete audio once the meeting is transcribed, whatever its age.
     public static let untilTranscribed = -1
-    private static let earliestStartedAt = Date(timeIntervalSince1970: 946_684_800) // 2000-01-01 UTC
+    private static let earliestAudioStart = Date(timeIntervalSince1970: 946_684_800) // 2000-01-01 UTC
 
     public var items: [RetentionItem] = []
     public var skipped: [RetentionSkip] = []
@@ -45,22 +45,23 @@ public struct RetentionPlan: Sendable, Equatable {
         var plan = RetentionPlan()
         for input in inputs {
             let m = input.meeting
-            let age = ageDays(m.startedAt, now: now)
+            let transcriptAge = ageDays(m.startedAt, now: now, for: .trash)
+            let audioAge = ageDays(m.startedAt, now: now, for: .removeAudio)
             let untilTranscribed = keepAudioDays == Self.untilTranscribed
-            let pastTranscript = keepTranscriptDays > 0 && age > Double(keepTranscriptDays)
-            let pastAudio = untilTranscribed || (keepAudioDays > 0 && age > Double(keepAudioDays))
+            let pastTranscript = keepTranscriptDays > 0 && transcriptAge > Double(keepTranscriptDays)
+            let pastAudio = untilTranscribed || (keepAudioDays > 0 && audioAge > Double(keepAudioDays))
             guard pastTranscript || pastAudio else { continue }
             if m.status == .recording || m.status == .processing || queued.contains(m.id) {
                 plan.skipped.append(RetentionSkip(id: m.id, reason: .busy)); continue
             }
             if pastTranscript {
-                plan.items.append(RetentionItem(id: m.id, action: .trash, ageDays: age, ageLimitDays: keepTranscriptDays))
+                plan.items.append(RetentionItem(id: m.id, action: .trash, ageDays: transcriptAge, ageLimitDays: keepTranscriptDays))
             } else if m.audioRemovedAt != nil {
                 plan.skipped.append(RetentionSkip(id: m.id, reason: .audioAlreadyRemoved))
             } else if m.status != .done || !input.hasTranscript {
                 plan.skipped.append(RetentionSkip(id: m.id, reason: .noTranscript))
             } else {
-                plan.items.append(RetentionItem(id: m.id, action: .removeAudio, ageDays: age,
+                plan.items.append(RetentionItem(id: m.id, action: .removeAudio, ageDays: audioAge,
                                                 ageLimitDays: untilTranscribed ? nil : keepAudioDays))
             }
         }
@@ -83,8 +84,11 @@ public struct RetentionPlan: Sendable, Equatable {
         return plan
     }
 
-    fileprivate static func ageDays(_ startedAt: Date, now: Date) -> Double {
-        guard startedAt >= earliestStartedAt, startedAt <= now else { return 0 }
+    fileprivate static func ageDays(_ startedAt: Date, now: Date, for action: RetentionAction) -> Double {
+        // Missing dates decode as the Unix epoch. Imports can have real creation dates before 2000.
+        guard startedAt.timeIntervalSince1970 != 0, startedAt <= now,
+              Int64(exactly: (startedAt.timeIntervalSince1970 * 1_000).rounded()) != nil else { return 0 }
+        if action == .removeAudio && startedAt < earliestAudioStart { return 0 }
         return now.timeIntervalSince(startedAt) / 86_400
     }
 
@@ -126,7 +130,8 @@ public enum Retention {
             do {
                 var m = try store.loadMeeting(item.id)
                 guard m.status != .recording, m.status != .processing else { continue }
-                if let limit = item.ageLimitDays, RetentionPlan.ageDays(m.startedAt, now: now) <= Double(limit) {
+                if let limit = item.ageLimitDays,
+                   RetentionPlan.ageDays(m.startedAt, now: now, for: item.action) <= Double(limit) {
                     continue
                 }
                 let folder = store.folder(item.id)

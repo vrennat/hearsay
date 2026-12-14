@@ -101,8 +101,24 @@ final class RetentionTests: XCTestCase {
         }
     }
 
-    func testInvalidStartedAtNeverTriggersAgeBasedRetention() throws {
-        var missing = try JSONCoding.decoder().decode(Meeting.self, from: Data(#"{"id":"missing","status":"done"}"#.utf8))
+    func testPre2000ImportExpiresWithTranscriptButNotAudioLimit() throws {
+        let id = "old-import"
+        let (store, audio) = try savedMeeting(id)
+        var imported = try store.loadMeeting(id)
+        imported.startedAt = TestSupport.date("1999-12-31T23:59:59Z")
+        try store.saveMeeting(imported)
+
+        let audioOnly = RetentionPlan.make(store: store, now: now, keepAudioDays: 30, keepTranscriptDays: 0)
+        XCTAssertEqual(audioOnly.items, [])
+        XCTAssertTrue(FileManager.default.fileExists(atPath: audio.path))
+        let expired = RetentionPlan.make(store: store, now: now, keepAudioDays: 30, keepTranscriptDays: 365)
+        XCTAssertEqual(expired.items.map(\.action), [.trash])
+        XCTAssertEqual(Retention.apply(expired, store: store, now: now), [id])
+        XCTAssertFalse(FileManager.default.fileExists(atPath: store.folder(id).path))
+    }
+
+    func testAgeBasedAudioRetentionRequiresPlausibleStartedAt() throws {
+        let missing = try JSONCoding.decoder().decode(Meeting.self, from: Data(#"{"id":"missing","status":"done"}"#.utf8))
         XCTAssertEqual(missing.startedAt, Date(timeIntervalSince1970: 0))
         var tooEarly = missing
         tooEarly.id = "before-2000"
@@ -110,13 +126,15 @@ final class RetentionTests: XCTestCase {
         let future = meeting("future", daysAgo: -1)
         let inputs = [missing, tooEarly, future].map { RetentionPlan.Input(meeting: $0, hasTranscript: true) }
         XCTAssertEqual(plan(inputs, audio: 30, transcript: 0).items, [])
-        XCTAssertEqual(plan(inputs, audio: 0, transcript: 365).items, [])
-        let transcribed = plan(inputs, audio: RetentionPlan.untilTranscribed)
+        XCTAssertEqual(plan(inputs, audio: 0, transcript: 365).items.map(\.id), ["before-2000"])
+        let transcribed = plan(inputs, audio: RetentionPlan.untilTranscribed, transcript: 0)
         XCTAssertEqual(transcribed.items.map(\.id), ["missing", "before-2000", "future"])
         XCTAssertEqual(transcribed.items.map(\.action), [.removeAudio, .removeAudio, .removeAudio])
 
-        missing.startedAt = TestSupport.date("2000-01-01T00:00:00Z")
-        XCTAssertEqual(plan([.init(meeting: missing, hasTranscript: true)]).items.map(\.action), [.trash])
+        var boundary = tooEarly
+        boundary.startedAt = TestSupport.date("2000-01-01T00:00:00Z")
+        let atCutoff = plan([.init(meeting: boundary, hasTranscript: true)], transcript: 0)
+        XCTAssertEqual(atCutoff.items.map(\.action), [.removeAudio])
 
         for changedDate in [tooEarly.startedAt, future.startedAt, now.addingTimeInterval(-86_400)] {
             let id = "date-changed"
