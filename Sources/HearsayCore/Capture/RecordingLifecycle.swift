@@ -1,8 +1,8 @@
 import AVFoundation
 import Foundation
 
-/// `meeting.json` is written exactly twice per recording: once at start (`recording`) and once at stop
-/// (`recorded`, `endedAt`, `streams`). Never in between, so a crash leaves the start record and the CAFs.
+/// Capture writes `meeting.json` at start and stop. Stream sidecars keep the start offsets
+/// recoverable alongside the audio even after a successful stop.
 public enum RecordingLifecycle {
     public static let interruptedError = "interrupted"
 
@@ -30,8 +30,15 @@ public enum RecordingLifecycle {
 
     /// The single stop write: `recorded`, `endedAt`, the streams that got audio.
     public static func finish(_ meeting: Meeting, store: MeetingStore, endedAt: Date, streams: [AudioStream],
-                              error: String? = nil) throws -> Meeting {
+                              error: String? = nil, titleDraft: String? = nil) throws -> Meeting {
         var m = meeting
+        // An unsubmitted edit takes precedence over an earlier Return or CLI rename.
+        if let titleDraft, !titleDraft.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
+            MeetingEdits.applyUserTitle(titleDraft, to: &m)
+        } else if let saved = try? store.loadMeeting(meeting.id), saved.titleEditedByUser, !saved.title.isEmpty {
+            m.title = saved.title
+            m.titleEditedByUser = true
+        }
         m.status = .recorded
         m.endedAt = JSONCoding.millisecondRounded(endedAt)
         m.streams = streams.sorted { $0.kind == .mic && $1.kind != .mic }

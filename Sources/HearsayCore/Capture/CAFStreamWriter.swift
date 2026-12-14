@@ -73,15 +73,16 @@ public final class CAFStreamWriter: @unchecked Sendable {
     public var levelSnapshot: AudioLevel { lock.lock(); defer { lock.unlock() }; return level }
     public var durationSeconds: Double { lock.lock(); defer { lock.unlock() }; return timeline.durationSeconds }
 
-    /// Closes the file. A stream that never got a buffer deletes its empty file and returns nil.
+    /// Closes the file, leaving its offset sidecar alongside the audio.
+    /// A stream that never got a buffer deletes its empty file and returns nil.
     public func finish() -> AudioStream? {
         lock.lock(); defer { lock.unlock() }
         file = nil
         if cuts > 0 {
             log.info("\(kind.rawValue): cut \(String(format: "%.1f", Double(cutFrames) / format.sampleRate)) s that ran ahead of the clock, \(cuts) buffer(s)")
         }
-        try? FileManager.default.removeItem(at: Self.sidecarURL(for: url))
         guard let offset = timeline.startOffset else {
+            try? FileManager.default.removeItem(at: Self.sidecarURL(for: url))
             try? FileManager.default.removeItem(at: url)
             return nil
         }
@@ -90,7 +91,7 @@ public final class CAFStreamWriter: @unchecked Sendable {
     }
 
     /// `audio/<kind>.json`: the stream record, written once at the first buffer so crash recovery
-    /// keeps the start offset without touching `meeting.json` mid-recording. Deleted at `finish()`.
+    /// keeps the start offset without touching `meeting.json` mid-recording.
     public static func sidecarURL(for caf: URL) -> URL {
         caf.deletingPathExtension().appendingPathExtension("json")
     }
@@ -99,7 +100,7 @@ public final class CAFStreamWriter: @unchecked Sendable {
         let stream = AudioStream(kind: kind, file: "audio/\(url.lastPathComponent)", startOffset: offset,
                                  sampleRate: format.sampleRate, channels: Int(format.channelCount))
         let dest = Self.sidecarURL(for: url)
-        // Synchronous: once per stream, and it must land before `finish()` deletes it.
+        // Write synchronously so recovery can read the offset as soon as audio is on disk.
         if let data = try? JSONCoding.encoder().encode(stream) { try? AtomicFile.write(data, to: dest) }
     }
 

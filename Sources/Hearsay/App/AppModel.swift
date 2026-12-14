@@ -180,6 +180,7 @@ final class AppModel {
         guard let s = session else { return }
         let m = s.stop(reason: reason)
         session = nil
+        MainWindowModel.shared.detail?.recordingStopped(m)
         IdleCallDetector.shared.snoozeCurrentCall()
         refreshRecent()
         // Queued after the live transcript's last save, so the pipeline reads its final names and lines.

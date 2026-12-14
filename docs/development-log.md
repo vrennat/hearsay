@@ -108,6 +108,10 @@ In a finished transcript, the inspector shows Confirmed or Unconfirmed beside ea
 
 ## Audio retention safeguards (2026-12-13)
 
-Permanent audio removal requires a completed meeting with a readable transcript containing nonblank text. Retention checks each file in `audio/` against the full stream paths, including any `.enc` suffix. An unlisted file blocks removal unless it opens as audio with zero frames.
+Permanent audio removal requires a completed meeting with a readable transcript containing nonblank text. Retention checks each file in `audio/` against the full stream paths, including any `.enc` suffix. Retention ignores `<stem>.json` offset sidecars for listed streams. Any other unlisted file blocks removal unless it opens as audio with zero frames.
 
 Imports inherit the source file’s creation date. Transcript expiration can move pre-2000 imports to the Trash, while age-based permanent audio removal still requires a start date on or after January 1, 2000 UTC. Missing and future start dates never trigger an age limit.
+
+## Stop keeps the typed title and the offset sidecars (2026-12-13)
+
+Stop saves a nonblank draft title with the recording metadata, even without Return. Stop leaves the stream offset sidecars alongside the audio, even after saving `meeting.json`.

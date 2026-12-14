@@ -83,7 +83,7 @@ final class MainWindowModel {
         guard detail?.id != selection else { return }
         detail?.close()
         detail = selection.flatMap { id in meetings.first { $0.id == id } }
-            .map { MeetingModel(meeting: $0, store: AppModel.shared.store) }
+            .map { MeetingModel(meeting: $0, store: AppModel.shared.store, session: AppModel.shared.session) }
     }
 
     // MARK: Row actions

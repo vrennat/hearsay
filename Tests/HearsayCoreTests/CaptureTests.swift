@@ -320,6 +320,157 @@ import Testing
         #expect(done.streams[1].startOffset == 3.5)
     }
 
+    @Test func stopCommitsUnsubmittedTitle() throws {
+        let store = MeetingStore(root: try TestSupport.tempRoot())
+        let m = try RecordingLifecycle.begin(store: store, startedAt: Date(), title: "Original title")
+        let stopped = try RecordingLifecycle.finish(m, store: store, endedAt: Date(), streams: [],
+                                                    titleDraft: "Typed without Return")
+        #expect(stopped.title == "Typed without Return")
+        #expect(stopped.titleEditedByUser)
+        #expect(try store.loadMeeting(m.id) == stopped)
+    }
+
+    @Test func stopPreservesATitleEditedDuringCapture() throws {
+        let store = MeetingStore(root: try TestSupport.tempRoot())
+        let m = try RecordingLifecycle.begin(store: store, startedAt: Date(), title: "Original title")
+        try MeetingEdits.setTitle(id: m.id, title: "Edited title", store: store)
+
+        let stopped = try RecordingLifecycle.finish(m, store: store, endedAt: Date(), streams: [])
+        #expect(stopped.title == "Edited title")
+        #expect(stopped.titleEditedByUser)
+        #expect(try store.loadMeeting(m.id) == stopped)
+    }
+
+    @Test(arguments: ["Final draft", "  "])
+    func stopOnlyOverridesAnEarlierSaveWithANonblankDraft(_ draft: String) throws {
+        let store = MeetingStore(root: try TestSupport.tempRoot())
+        let m = try RecordingLifecycle.begin(store: store, startedAt: Date(), title: "Original title")
+        try MeetingEdits.setTitle(id: m.id, title: "Earlier save", store: store)
+
+        let stopped = try RecordingLifecycle.finish(m, store: store, endedAt: Date(), streams: [],
+                                                    titleDraft: draft)
+        #expect(stopped.title == (draft == "  " ? "Earlier save" : "Final draft"))
+        #expect(try store.loadMeeting(m.id) == stopped)
+    }
+
+    @Test func stopKeepsCalendarFieldsThatNeverReachedDisk() throws {
+        let store = MeetingStore(root: try TestSupport.tempRoot())
+        var m = try RecordingLifecycle.begin(store: store, startedAt: Date(), title: "Sample")
+        // The calendar save failed: the session holds these, meeting.json does not.
+        m.attendees = ["Alice", "Bob"]
+        m.me = "Alice"
+
+        let stopped = try RecordingLifecycle.finish(m, store: store, endedAt: Date(), streams: [])
+        #expect(stopped.attendees == ["Alice", "Bob"])
+        #expect(stopped.me == "Alice")
+        #expect(try store.loadMeeting(m.id) == stopped)
+    }
+
+    @Test func stopKeepsSessionFieldsWhenDiskMetadataIsPartial() throws {
+        let store = MeetingStore(root: try TestSupport.tempRoot())
+        let m = try RecordingLifecycle.begin(store: store, startedAt: Date(), title: "Original title")
+        try store.writeText(#"{"title":"Edited title","titleEditedByUser":true,"status":"recording"}"#,
+                            id: m.id, name: MeetingStore.meetingFile)
+
+        let stopped = try RecordingLifecycle.finish(m, store: store, endedAt: Date(), streams: [])
+        #expect(stopped.startedAt == m.startedAt)
+        #expect(stopped.engine == m.engine)
+        #expect(stopped.title == "Edited title")
+    }
+
+    @Test func stopFallsBackToInMemoryMeetingWhenMetadataIsUnreadable() throws {
+        let store = MeetingStore(root: try TestSupport.tempRoot())
+        let m = try RecordingLifecycle.begin(store: store, startedAt: Date(), title: "Original title")
+        try store.writeText("invalid JSON", id: m.id, name: MeetingStore.meetingFile)
+
+        let stopped = try RecordingLifecycle.finish(m, store: store, endedAt: Date(), streams: [])
+        #expect(stopped.title == m.title)
+        #expect(stopped.status == .recorded)
+        #expect(try store.loadMeeting(m.id) == stopped)
+    }
+
+    private func stopWithBothStreams(in store: MeetingStore) throws -> Meeting {
+        let m = try RecordingLifecycle.begin(store: store, startedAt: Date())
+        let start = HostClock.now()
+        let streams = try [StreamKind.mic, .system].map { kind in
+            let caf = store.folder(m.id).appendingPathComponent("audio/\(kind.rawValue).caf")
+            let w = try CAFStreamWriter(kind: kind, url: caf, sampleRate: 16_000, channels: 1, meetingStartHostTime: start)
+            w.append(Self.tone(frames: 1600, rate: 16_000), hostTime: start + (kind == .mic ? 1_000_000 : 2_000_000))
+            let sidecar = CAFStreamWriter.sidecarURL(for: caf)
+            #expect(FileManager.default.fileExists(atPath: sidecar.path))
+            let stream = try #require(w.finish())
+            #expect(FileManager.default.fileExists(atPath: sidecar.path))
+            return stream
+        }
+
+        let stopped = try RecordingLifecycle.finish(m, store: store, endedAt: Date(), streams: streams)
+        #expect(stopped.streams == streams)
+        return stopped
+    }
+
+    @Test func retentionRemovesExpiredAudioAfterSuccessfulStop() throws {
+        let store = MeetingStore(root: try TestSupport.tempRoot())
+        let stopped = try stopWithBothStreams(in: store)
+        let audio = store.folder(stopped.id).appendingPathComponent("audio")
+        for name in ["mic.caf", "system.caf", "mic.json", "system.json"] {
+            try #require(FileManager.default.fileExists(atPath: audio.appendingPathComponent(name).path))
+        }
+
+        var meeting = try store.loadMeeting(stopped.id)
+        try store.saveTranscript(TestSupport.smallMeeting().1, id: meeting.id)
+        meeting.status = .done
+        try store.saveMeeting(meeting)
+
+        let now = meeting.startedAt.addingTimeInterval(31 * 86_400)
+        let plan = RetentionPlan.make(store: store, now: now, keepAudioDays: 30, keepTranscriptDays: 365)
+        #expect(plan.items.map(\.action) == [.removeAudio])
+        #expect(Retention.apply(plan, store: store, now: now) == [meeting.id])
+        #expect(!FileManager.default.fileExists(atPath: audio.path))
+        #expect(try store.loadMeeting(meeting.id).audioRemovedAt == now)
+    }
+
+    @Test func streamSidecarsKeepTheirOffsetsAfterSuccessfulStop() throws {
+        let store = MeetingStore(root: try TestSupport.tempRoot())
+        let m = try stopWithBothStreams(in: store)
+        let streams = m.streams
+        #expect(try store.loadMeeting(m.id).streams == streams)
+        let audio = store.folder(m.id).appendingPathComponent("audio")
+        #expect(RecordingLifecycle.streamsOnDisk(audio) == streams)
+        for stream in streams {
+            let caf = store.folder(m.id).appendingPathComponent(stream.file)
+            let sidecar = CAFStreamWriter.sidecarURL(for: caf)
+            #expect(FileManager.default.fileExists(atPath: sidecar.path))
+            #expect(stream.startOffset > 0)
+            #expect(try AVAudioFile(forReading: caf).length == 1600)
+        }
+    }
+
+    @Test func failedStopSaveKeepsAudioAndOffsetSidecar() throws {
+        let store = MeetingStore(root: try TestSupport.tempRoot())
+        let m = try RecordingLifecycle.begin(store: store, startedAt: Date())
+        let folder = store.folder(m.id)
+        let caf = folder.appendingPathComponent("audio/mic.caf")
+        let start = HostClock.now()
+        let w = try CAFStreamWriter(kind: .mic, url: caf, sampleRate: 16_000, channels: 1, meetingStartHostTime: start)
+        w.append(Self.tone(frames: 1600, rate: 16_000), hostTime: start + 1_000_000)
+        let sidecar = CAFStreamWriter.sidecarURL(for: caf)
+        let originalSidecar = try Data(contentsOf: sidecar)
+        let stream = try #require(w.finish())
+        #expect(stream.startOffset > 0)
+        let originalAudio = try Data(contentsOf: caf)
+
+        let fm = FileManager.default
+        try fm.setAttributes([.posixPermissions: 0o500], ofItemAtPath: folder.path)
+        defer { try? fm.setAttributes([.posixPermissions: 0o700], ofItemAtPath: folder.path) }
+        #expect(throws: (any Error).self) {
+            try RecordingLifecycle.finish(m, store: store, endedAt: Date(), streams: [stream])
+        }
+        try fm.setAttributes([.posixPermissions: 0o700], ofItemAtPath: folder.path)
+        #expect(try store.loadMeeting(m.id) == m)
+        #expect(try Data(contentsOf: sidecar) == originalSidecar)
+        #expect(try Data(contentsOf: caf) == originalAudio)
+    }
+
     @Test func recoveryMarksRecordingMeetingsInterrupted() throws {
         let store = MeetingStore(root: try TestSupport.tempRoot())
         let start = TestSupport.date("2026-10-23T09:30:00.000Z")
@@ -367,7 +518,7 @@ import Testing
         let stream = try #require(w.finish())
         #expect(stream.sampleRate == rate)
         #expect(stream.channels == 2)
-        #expect(!FileManager.default.fileExists(atPath: CAFStreamWriter.sidecarURL(for: url).path))
+        #expect(FileManager.default.fileExists(atPath: CAFStreamWriter.sidecarURL(for: url).path))
         let f = try AVAudioFile(forReading: url)
         #expect(abs(Double(f.length) - 1.1 * rate) < 2)  // 0.1 + 0.9 silence + 0.1
     }
