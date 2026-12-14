@@ -104,4 +104,4 @@ Removed zero-slot and nearby-turn fallback, which falsely assigned unknown words
 
 ## Speaker confirmation labels (2026-12-13)
 
-In a finished transcript, the inspector shows Confirmed or Unconfirmed beside each saved name, and an unconfirmed name carries a `?` in the transcript and timeline. The status hides while the name field holds a different name from the saved one.
+In a finished transcript, the inspector shows Confirmed or Unconfirmed beside each saved name, and an unconfirmed name carries a `?` in the transcript. The timeline lanes are too narrow to hold the mark, so they show the name alone. The status hides while the name field holds a different name from the saved one.

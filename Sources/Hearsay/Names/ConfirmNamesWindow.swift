@@ -39,6 +39,8 @@ final class ConfirmNamesModel {
             self.error = "Could not confirm \(p.name): \(error)"
             log.error("Confirm \(p.name): \(error)")
         }
+        // The open meeting shows these names, so it has to re-read them.
+        for e in p.entries { MainWindowModel.shared.reload(e.meetingID) }
         reload()
     }
 }

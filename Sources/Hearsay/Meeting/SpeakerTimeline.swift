@@ -23,7 +23,7 @@ struct SpeakerTimeline: View {
             HStack(alignment: .top, spacing: 8) {
                 VStack(alignment: .trailing, spacing: 4) {
                     ForEach(lanes) { s in
-                        Text(model.speakerLabel(s.id)).font(.caption2.weight(.medium))
+                        Text(model.displayName(s.id)).font(.caption2.weight(.medium))
                             .foregroundStyle(.secondary).lineLimit(1)
                             .frame(width: Self.nameWidth, height: Self.laneHeight, alignment: .trailing)
                     }
@@ -32,7 +32,7 @@ struct SpeakerTimeline: View {
             }
             .accessibilityElement(children: .ignore)
             .accessibilityLabel("Speaker timeline")
-            .accessibilityValue(lanes.map { "\(model.speakerLabel($0.id)) \(ElapsedLabel.spoken($0.talkSeconds))" }.joined(separator: ", "))
+            .accessibilityValue(lanes.map { "\(model.displayName($0.id)) \(ElapsedLabel.spoken($0.talkSeconds))" }.joined(separator: ", "))
         }
     }
 
