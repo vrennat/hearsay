@@ -103,10 +103,19 @@ public enum Retention {
 
     private static func containsUnlistedCapture(in audio: URL, streams: [AudioStream]) throws -> Bool {
         let listed = Set(streams.map(\.file))
+        // Offset sidecars keep the original stem through compression and encryption.
+        let listedStems = Set(listed.map { path in
+            let file = path as NSString
+            let plain = file.pathExtension == EncryptedFile.suffix ? file.deletingPathExtension : path
+            return (plain as NSString).deletingPathExtension
+        })
         let files = try FileManager.default.contentsOfDirectory(at: audio, includingPropertiesForKeys: [.isRegularFileKey])
         return try files.contains { file in
             guard try file.resourceValues(forKeys: [.isRegularFileKey]).isRegularFile == true else { return true }
             guard !listed.contains("audio/\(file.lastPathComponent)") else { return false }
+            if file.pathExtension == "json" {
+                return !listedStems.contains("audio/\(file.deletingPathExtension().lastPathComponent)")
+            }
             // Only a readable, zero-frame capture is safe to discard alongside the listed streams.
             guard !EncryptedFile.isEncrypted(file), let capture = try? AVAudioFile(forReading: file) else { return true }
             return capture.length != 0

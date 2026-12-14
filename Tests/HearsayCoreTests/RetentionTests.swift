@@ -166,6 +166,21 @@ final class RetentionTests: XCTestCase {
         XCTAssertTrue(FileManager.default.fileExists(atPath: audio.path))
     }
 
+    func testApplyIgnoresOnlyOffsetSidecarsMatchingListedStreams() throws {
+        for (stream, name) in [("mic.m4a", "mic.json"), ("mic.m4a", "other.json"),
+                               ("mic.m4a.enc", "mic.json"), ("mic.m4a.enc", "mic.m4a.json")] {
+            let id = "sidecar-\(stream)-\(name)"
+            let (store, audio) = try savedMeeting(id, stream: stream)
+            try Data("{}".utf8).write(to: audio.appendingPathComponent(name))
+            let plan = RetentionPlan.make(store: store, now: now, keepAudioDays: 30, keepTranscriptDays: 0)
+            XCTAssertEqual(plan.items.map(\.action), [.removeAudio])
+            let shouldRemove = name == "mic.json"
+            XCTAssertEqual(Retention.apply(plan, store: store, now: now), shouldRemove ? [id] : [], name)
+            XCTAssertEqual(FileManager.default.fileExists(atPath: audio.path), !shouldRemove, name)
+            XCTAssertEqual(try store.loadMeeting(id).audioRemovedAt, shouldRemove ? now : nil, name)
+        }
+    }
+
     func testApplyKeepsUnlistedCapturesWithFrames() throws {
         for name in ["mic.caf", "backup.caf", "system.caf", "system.caf.enc", "system.aiff",
                      "system.aiff.enc", "system.bwf.enc"] {
@@ -231,12 +246,14 @@ final class RetentionTests: XCTestCase {
         XCTAssertFalse(FileManager.default.fileExists(atPath: audio.path))
     }
 
-    private func savedMeeting(_ id: String) throws -> (MeetingStore, URL) {
+    private func savedMeeting(_ id: String, stream: String = "mic.m4a") throws -> (MeetingStore, URL) {
         let store = MeetingStore(root: try TestSupport.tempRoot())
         let audio = store.folder(id).appendingPathComponent("audio", isDirectory: true)
         try FileManager.default.createDirectory(at: audio, withIntermediateDirectories: true)
-        try Data("fixture".utf8).write(to: audio.appendingPathComponent("mic.m4a"))
-        try store.saveMeeting(meeting(id, daysAgo: 40))
+        try Data("fixture".utf8).write(to: audio.appendingPathComponent(stream))
+        var saved = meeting(id, daysAgo: 40)
+        saved.streams[0].file = "audio/\(stream)"
+        try store.saveMeeting(saved)
         try store.saveTranscript(TestSupport.smallMeeting().1, id: id)
         return (store, audio)
     }
