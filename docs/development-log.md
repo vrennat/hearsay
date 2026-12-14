@@ -108,4 +108,4 @@ In a finished transcript, the inspector shows Confirmed or Unconfirmed beside ea
 
 ## Stop keeps the typed title and the offset sidecars (2026-12-13)
 
-A title typed while recording survives Stop. The stream offset sidecars are removed only after `meeting.json` is saved, so a failed or interrupted save leaves the offsets on disk.
+A title typed while recording survives Stop. Stop leaves the stream offset sidecars alongside the audio, even after saving `meeting.json`.

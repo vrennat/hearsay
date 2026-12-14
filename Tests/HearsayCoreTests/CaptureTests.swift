@@ -367,14 +367,14 @@ import Testing
         #expect(try store.loadMeeting(m.id) == stopped)
     }
 
-    @Test func streamSidecarsSurviveUntilStopMetadataIsSaved() throws {
+    @Test func streamSidecarsKeepTheirOffsetsAfterSuccessfulStop() throws {
         let store = MeetingStore(root: try TestSupport.tempRoot())
         let m = try RecordingLifecycle.begin(store: store, startedAt: Date())
         let start = HostClock.now()
         let streams = try [StreamKind.mic, .system].map { kind in
             let caf = store.folder(m.id).appendingPathComponent("audio/\(kind.rawValue).caf")
             let w = try CAFStreamWriter(kind: kind, url: caf, sampleRate: 16_000, channels: 1, meetingStartHostTime: start)
-            w.append(Self.tone(frames: 1600, rate: 16_000), hostTime: start + 1_000_000)
+            w.append(Self.tone(frames: 1600, rate: 16_000), hostTime: start + (kind == .mic ? 1_000_000 : 2_000_000))
             let sidecar = CAFStreamWriter.sidecarURL(for: caf)
             #expect(FileManager.default.fileExists(atPath: sidecar.path))
             let stream = try #require(w.finish())
@@ -384,9 +384,13 @@ import Testing
 
         _ = try RecordingLifecycle.finish(m, store: store, endedAt: Date(), streams: streams)
         #expect(try store.loadMeeting(m.id).streams == streams)
+        let audio = store.folder(m.id).appendingPathComponent("audio")
+        #expect(RecordingLifecycle.streamsOnDisk(audio) == streams)
         for stream in streams {
             let caf = store.folder(m.id).appendingPathComponent(stream.file)
-            #expect(!FileManager.default.fileExists(atPath: CAFStreamWriter.sidecarURL(for: caf).path))
+            let sidecar = CAFStreamWriter.sidecarURL(for: caf)
+            #expect(FileManager.default.fileExists(atPath: sidecar.path))
+            #expect(stream.startOffset > 0)
             #expect(try AVAudioFile(forReading: caf).length == 1600)
         }
     }

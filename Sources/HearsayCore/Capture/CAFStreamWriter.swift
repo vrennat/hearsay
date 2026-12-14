@@ -73,7 +73,7 @@ public final class CAFStreamWriter: @unchecked Sendable {
     public var levelSnapshot: AudioLevel { lock.lock(); defer { lock.unlock() }; return level }
     public var durationSeconds: Double { lock.lock(); defer { lock.unlock() }; return timeline.durationSeconds }
 
-    /// Closes the file, leaving its sidecar for recovery until the stop write commits.
+    /// Closes the file, leaving its offset sidecar alongside the audio.
     /// A stream that never got a buffer deletes its empty file and returns nil.
     public func finish() -> AudioStream? {
         lock.lock(); defer { lock.unlock() }

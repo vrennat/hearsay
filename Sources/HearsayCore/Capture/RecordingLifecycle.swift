@@ -2,7 +2,7 @@ import AVFoundation
 import Foundation
 
 /// Capture writes `meeting.json` at start and stop. Stream sidecars keep the start offsets
-/// recoverable until the stop write commits them to `meeting.json`.
+/// recoverable alongside the audio even after a successful stop.
 public enum RecordingLifecycle {
     public static let interruptedError = "interrupted"
 
@@ -42,7 +42,6 @@ public enum RecordingLifecycle {
         m.streams = streams.sorted { $0.kind == .mic && $1.kind != .mic }
         m.error = error
         try store.saveMeeting(m)
-        removeSidecars(for: m.streams, in: store.folder(m.id))
         return m
     }
 
@@ -73,13 +72,6 @@ public enum RecordingLifecycle {
             }
         }
         return recovered
-    }
-
-    private static func removeSidecars(for streams: [AudioStream], in folder: URL) {
-        for stream in streams where stream.file == "audio/\(stream.kind.rawValue).caf" {
-            let caf = folder.appendingPathComponent(stream.file)
-            try? FileManager.default.removeItem(at: CAFStreamWriter.sidecarURL(for: caf))
-        }
     }
 
     /// Streams from the CAFs on disk, with the start offsets their writers saved in `audio/<kind>.json`
