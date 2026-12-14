@@ -205,6 +205,11 @@ struct SpeakerRowView: View {
     let row: MeetingModel.SpeakerRow
     @State private var text = ""
 
+    /// A confirmation status describes the saved name, so it hides while the field holds another one.
+    static func showsNameStatus(savedName: String?, draft: String) -> Bool {
+        savedName?.trimmingCharacters(in: .whitespaces) == draft.trimmingCharacters(in: .whitespaces)
+    }
+
     var body: some View {
         VStack(alignment: .leading, spacing: 3) {
             HStack {
@@ -226,15 +231,19 @@ struct SpeakerRowView: View {
                     .onSubmit { model.rename(row.id, to: text) }
                     .accessibilityLabel("Name for \(row.label)")
                     .help("Type a name and press Return to save")
-                if row.name != nil, model.isGuess(row.id) {
-                    HStack(spacing: 6) {
-                        Label("Guessed", systemImage: "questionmark.circle").font(.caption).foregroundStyle(.secondary)
-                        Spacer(minLength: 4)
-                        Button("Confirm", systemImage: "checkmark") { model.confirm(row.id) }
-                            .controlSize(.small)
-                            .help("Confirm this speaker so Hearsay recognizes their voice in future meetings.")
+                if Self.showsNameStatus(savedName: row.name, draft: text) {
+                    if model.isGuess(row.id) {
+                        HStack(spacing: 6) {
+                            Label("Unconfirmed", systemImage: "questionmark.circle").font(.caption).foregroundStyle(.secondary)
+                            Spacer(minLength: 4)
+                            Button("Confirm", systemImage: "checkmark") { model.confirm(row.id) }
+                                .controlSize(.small)
+                                .help("Confirm this speaker so Hearsay recognizes their voice in future meetings.")
+                        }
+                        .accessibilityElement(children: .contain)
+                    } else {
+                        Label("Confirmed", systemImage: "checkmark.circle").font(.caption).foregroundStyle(.secondary)
                     }
-                    .accessibilityElement(children: .contain)
                 }
             }
             if row.name == nil {
@@ -398,14 +407,14 @@ struct TranscriptPanel: View {
                                 Menu {
                                     MoveLineMenu(model: model, line: line)
                                 } label: {
-                                    Text(model.displayName(line.speaker)).fontWeight(.semibold).lineLimit(1).fixedSize()
+                                    Text(model.speakerLabel(line.speaker)).fontWeight(.semibold).lineLimit(1).fixedSize()
                                         .foregroundStyle(model.color(for: line.speaker))
                                 }
                                 .menuStyle(.button).buttonStyle(.plain).menuIndicator(.hidden).fixedSize()
                                 .help("Wrong speaker? Move this line to someone else")
                                 .accessibilityHint("Move this line to another speaker")
                             } else {
-                                Text(model.displayName(line.speaker)).fontWeight(.semibold).lineLimit(1).fixedSize()
+                                Text(model.speakerLabel(line.speaker)).fontWeight(.semibold).lineLimit(1).fixedSize()
                                     .foregroundStyle(model.color(for: line.speaker))
                             }
                             Text(line.text).textSelection(.enabled).frame(maxWidth: .infinity, alignment: .leading)

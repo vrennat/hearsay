@@ -41,6 +41,7 @@ let package = Package(
             dependencies: ["HearsayCore"],
             resources: [.copy("Fixtures")]
         ),
+        .testTarget(name: "HearsayAppTests", dependencies: ["Hearsay", "HearsayCore"]),
     ],
     swiftLanguageModes: [.v5]
 )

@@ -128,6 +128,13 @@ final class MeetingModel {
     /// A name naming guessed (or one from before guesses were recorded) that you have not confirmed.
     func isGuess(_ speaker: String) -> Bool { meeting.nameIsGuess(speaker) }
 
+    /// The name as the transcript and timeline show it: a guess carries a "?". Live lines have no
+    /// confirmation state, so they are shown as they are.
+    func speakerLabel(_ speaker: String) -> String {
+        let guessed = (lines.source == .transcript || lines.source == .cleanedTranscript) && isGuess(speaker)
+        return displayName(speaker) + (guessed ? " ?" : "")
+    }
+
     /// Confirms a guessed name, so it helps recognise this voice in other meetings.
     func confirm(_ speaker: String) {
         guard let name = meeting.speakerNames[speaker] else { return }
