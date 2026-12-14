@@ -308,7 +308,7 @@ final class AudioEncryptionTests: XCTestCase {
         try store.saveMeeting(m)
         try AudioVault.encryptMeeting(id, store: store)
         try TestVault.lock(store)
-        try store.saveTranscript(Transcript(engine: "parakeet", processedAt: now, speakers: [], utterances: []), id: id)
+        try store.saveTranscript(TestSupport.smallMeeting().1, id: id)
         XCTAssertFalse(FileManager.default.fileExists(atPath: store.folder(id).appendingPathComponent("transcript.json").path))
         let p = RetentionPlan.make(store: store, now: now, keepAudioDays: 1, keepTranscriptDays: 0)
         XCTAssertEqual(p.items.map(\.action), [.removeAudio])

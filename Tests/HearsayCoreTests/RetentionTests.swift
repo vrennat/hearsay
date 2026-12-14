@@ -1,3 +1,5 @@
+import AVFoundation
+import CryptoKit
 import XCTest
 @testable import HearsayCore
 
@@ -56,6 +58,158 @@ final class RetentionTests: XCTestCase {
         XCTAssertEqual(p.items.map(\.action), [.removeAudio])
     }
 
+    func testPreviewAndApplyRequireDoneAndReadableNonblankTranscript() throws {
+        let cases = ["failed", "recorded", "corrupt", "truncated", "empty", "blank", "locked"]
+        for id in cases {
+            let (store, audio) = try savedMeeting(id)
+            let before = RetentionPlan.make(store: store, now: now, keepAudioDays: 30, keepTranscriptDays: 0)
+            XCTAssertEqual(before.items.map(\.action), [.removeAudio], id)
+
+            switch id {
+            case "failed", "recorded":
+                let status: MeetingStatus = id == "failed" ? .failed : .recorded
+                try store.saveMeeting(meeting(id, daysAgo: 40, status: status))
+            case "corrupt", "truncated":
+                let json = id == "corrupt" ? "invalid JSON" : "{\"utterances\":["
+                try Data(json.utf8).write(to: store.folder(id).appendingPathComponent(MeetingStore.transcriptFile))
+            case "empty", "blank":
+                var transcript = TestSupport.smallMeeting().1
+                if id == "empty" {
+                    transcript.utterances = []
+                } else {
+                    for index in transcript.utterances.indices { transcript.utterances[index].text = " \t\n" }
+                }
+                try store.saveTranscript(transcript, id: id)
+            case "locked":
+                try TestVault.lock(store)
+                TranscriptKeys.set(nil, for: store.root)
+                XCTAssertThrowsError(try store.loadTranscript(id)) {
+                    XCTAssertEqual($0 as? CryptoError, .transcriptsLocked)
+                }
+            default:
+                XCTFail("Unknown test case \(id)")
+            }
+
+            let after = RetentionPlan.make(store: store, now: now, keepAudioDays: 30, keepTranscriptDays: 0)
+            XCTAssertEqual(after.items, [], id)
+            XCTAssertEqual(after.skipped, [.init(id: id, reason: .noTranscript)], id)
+            XCTAssertEqual(Retention.apply(before, store: store, now: now), [], id)
+            XCTAssertTrue(FileManager.default.fileExists(atPath: audio.appendingPathComponent("mic.m4a").path), id)
+            let saved = try store.loadMeeting(id)
+            XCTAssertEqual(saved.streams, meeting(id, daysAgo: 40).streams, id)
+            XCTAssertNil(saved.audioRemovedAt, id)
+        }
+    }
+
+    func testInvalidStartedAtNeverTriggersAgeBasedRetention() throws {
+        var missing = try JSONCoding.decoder().decode(Meeting.self, from: Data(#"{"id":"missing","status":"done"}"#.utf8))
+        XCTAssertEqual(missing.startedAt, Date(timeIntervalSince1970: 0))
+        var tooEarly = missing
+        tooEarly.id = "before-2000"
+        tooEarly.startedAt = TestSupport.date("1999-12-31T23:59:59Z")
+        let future = meeting("future", daysAgo: -1)
+        let inputs = [missing, tooEarly, future].map { RetentionPlan.Input(meeting: $0, hasTranscript: true) }
+        XCTAssertEqual(plan(inputs, audio: 30, transcript: 0).items, [])
+        XCTAssertEqual(plan(inputs, audio: 0, transcript: 365).items, [])
+        let transcribed = plan(inputs, audio: RetentionPlan.untilTranscribed)
+        XCTAssertEqual(transcribed.items.map(\.id), ["missing", "before-2000", "future"])
+        XCTAssertEqual(transcribed.items.map(\.action), [.removeAudio, .removeAudio, .removeAudio])
+
+        missing.startedAt = TestSupport.date("2000-01-01T00:00:00Z")
+        XCTAssertEqual(plan([.init(meeting: missing, hasTranscript: true)]).items.map(\.action), [.trash])
+
+        for changedDate in [tooEarly.startedAt, future.startedAt, now.addingTimeInterval(-86_400)] {
+            let id = "date-changed"
+            let (store, audio) = try savedMeeting(id)
+            let agePlan = RetentionPlan.make(store: store, now: now, keepAudioDays: 30, keepTranscriptDays: 0)
+            let untilPlan = RetentionPlan.make(store: store, now: now, keepAudioDays: RetentionPlan.untilTranscribed,
+                                               keepTranscriptDays: 0)
+            XCTAssertEqual(agePlan.items.map(\.action), [.removeAudio])
+            var changed = try store.loadMeeting(id)
+            changed.startedAt = changedDate
+            try store.saveMeeting(changed)
+            XCTAssertEqual(Retention.apply(agePlan, store: store, now: now), [])
+            XCTAssertTrue(FileManager.default.fileExists(atPath: audio.path))
+            XCTAssertEqual(Retention.apply(untilPlan, store: store, now: now), [id])
+        }
+    }
+
+    func testUntilTranscribedKeepsAudioIfMeetingDateCannotBeSaved() throws {
+        let id = "unwritable-date"
+        let (store, audio) = try savedMeeting(id)
+        let metadata = store.folder(id).appendingPathComponent(MeetingStore.meetingFile)
+        var json = try XCTUnwrap(JSONSerialization.jsonObject(with: Data(contentsOf: metadata)) as? [String: Any])
+        json["startedAt"] = 1e30
+        try JSONSerialization.data(withJSONObject: json).write(to: metadata)
+        let plan = RetentionPlan.make(store: store, now: now, keepAudioDays: RetentionPlan.untilTranscribed,
+                                      keepTranscriptDays: 0)
+        XCTAssertEqual(plan.items.map(\.action), [.removeAudio])
+        XCTAssertEqual(Retention.apply(plan, store: store, now: now), [])
+        XCTAssertTrue(FileManager.default.fileExists(atPath: audio.path))
+    }
+
+    func testApplyKeepsUnlistedCapturesWithFramesButIgnoresHeaderOnly() throws {
+        for name in ["system.caf", "system.caf.enc", "system.aiff", "system.aiff.enc", "system.bwf.enc"] {
+            let id = "unlisted-\(name)"
+            let (store, audio) = try savedMeeting(id)
+            let plan = RetentionPlan.make(store: store, now: now, keepAudioDays: 30, keepTranscriptDays: 0)
+            XCTAssertEqual(plan.items.map(\.action), [.removeAudio])
+            let unlisted = audio.appendingPathComponent(name)
+            let encrypted = EncryptedFile.isEncrypted(unlisted)
+            let capture = encrypted ? unlisted.deletingPathExtension() : unlisted
+            if capture.pathExtension == "bwf" {
+                let wav = capture.deletingPathExtension().appendingPathExtension("wav")
+                try writeCapture(wav, frames: 160)
+                try FileManager.default.moveItem(at: wav, to: capture)
+            } else {
+                try writeCapture(capture, frames: 160)
+            }
+            XCTAssertEqual(try AVAudioFile(forReading: capture).length, 160)
+            if encrypted {
+                let sealed = try EncryptedFile.encrypt(Data(contentsOf: capture), key: SymmetricKey(size: .bits256))
+                try sealed.write(to: unlisted)
+                try FileManager.default.removeItem(at: capture)
+            }
+            let original = try Data(contentsOf: unlisted)
+            XCTAssertEqual(Retention.apply(plan, store: store, now: now), [], name)
+            XCTAssertEqual(try? Data(contentsOf: unlisted), original, name)
+            let saved = try store.loadMeeting(id)
+            XCTAssertEqual(saved.streams, meeting(id, daysAgo: 40).streams, name)
+            XCTAssertNil(saved.audioRemovedAt, name)
+        }
+        let id = "header-only"
+        let (store, audio) = try savedMeeting(id)
+        let header = audio.appendingPathComponent("system.caf")
+        try writeCapture(header, frames: 0)
+        XCTAssertEqual(try AVAudioFile(forReading: header).length, 0)
+        try writeCapture(audio.appendingPathComponent("mic.caf"), frames: 160)
+        try Data("notes".utf8).write(to: audio.appendingPathComponent("system.txt"))
+        let plan = RetentionPlan.make(store: store, now: now, keepAudioDays: 30, keepTranscriptDays: 0)
+        XCTAssertEqual(Retention.apply(plan, store: store, now: now), [id])
+        XCTAssertFalse(FileManager.default.fileExists(atPath: audio.path))
+    }
+
+    private func savedMeeting(_ id: String) throws -> (MeetingStore, URL) {
+        let store = MeetingStore(root: try TestSupport.tempRoot())
+        let audio = store.folder(id).appendingPathComponent("audio", isDirectory: true)
+        try FileManager.default.createDirectory(at: audio, withIntermediateDirectories: true)
+        try Data("fixture".utf8).write(to: audio.appendingPathComponent("mic.m4a"))
+        try store.saveMeeting(meeting(id, daysAgo: 40))
+        try store.saveTranscript(TestSupport.smallMeeting().1, id: id)
+        return (store, audio)
+    }
+
+    private func writeCapture(_ url: URL, frames: AVAudioFrameCount) throws {
+        let format = try XCTUnwrap(AVAudioFormat(standardFormatWithSampleRate: 16_000, channels: 1))
+        let file = try AVAudioFile(forWriting: url, settings: format.settings)
+        guard frames > 0 else { return }
+        let buffer = try XCTUnwrap(AVAudioPCMBuffer(pcmFormat: format, frameCapacity: frames))
+        buffer.frameLength = frames
+        let samples = try XCTUnwrap(buffer.floatChannelData?[0])
+        for index in 0..<Int(frames) { samples[index] = 0.25 }
+        try file.write(from: buffer)
+    }
+
     func testApplyRemovesAudioAndTrashes() throws {
         let store = MeetingStore(root: try TestSupport.tempRoot())
         for (id, days) in [("2026-01-01 0900 Old", 300.0), ("2026-09-01 0900 Mid", 50.0)] {
@@ -64,7 +218,7 @@ final class RetentionTests: XCTestCase {
             try FileManager.default.createDirectory(at: store.folder(id).appendingPathComponent("audio"), withIntermediateDirectories: true)
             try Data("x".utf8).write(to: store.folder(id).appendingPathComponent("audio/mic.m4a"))
             try store.saveMeeting(m)
-            try store.saveTranscript(Transcript(engine: "parakeet", processedAt: now, speakers: [], utterances: []), id: id)
+            try store.saveTranscript(TestSupport.smallMeeting().1, id: id)
         }
         let p = RetentionPlan.make(store: store, now: now, keepAudioDays: 30, keepTranscriptDays: 200)
         XCTAssertEqual(p.items.map(\.action), [.trash, .removeAudio])
