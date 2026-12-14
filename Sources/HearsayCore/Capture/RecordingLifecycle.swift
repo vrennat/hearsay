@@ -1,8 +1,8 @@
 import AVFoundation
 import Foundation
 
-/// `meeting.json` is written exactly twice per recording: once at start (`recording`) and once at stop
-/// (`recorded`, `endedAt`, `streams`). Never in between, so a crash leaves the start record and the CAFs.
+/// Capture writes `meeting.json` at start and stop. Stream sidecars keep the start offsets
+/// recoverable until the stop write commits them to `meeting.json`.
 public enum RecordingLifecycle {
     public static let interruptedError = "interrupted"
 
@@ -32,11 +32,17 @@ public enum RecordingLifecycle {
     public static func finish(_ meeting: Meeting, store: MeetingStore, endedAt: Date, streams: [AudioStream],
                               error: String? = nil) throws -> Meeting {
         var m = meeting
+        // The title is the one thing in `meeting.json` the app lets you edit while recording.
+        if let saved = try? store.loadMeeting(meeting.id), saved.titleEditedByUser, !saved.title.isEmpty {
+            m.title = saved.title
+            m.titleEditedByUser = true
+        }
         m.status = .recorded
         m.endedAt = JSONCoding.millisecondRounded(endedAt)
         m.streams = streams.sorted { $0.kind == .mic && $1.kind != .mic }
         m.error = error
         try store.saveMeeting(m)
+        removeSidecars(for: m.streams, in: store.folder(m.id))
         return m
     }
 
@@ -67,6 +73,13 @@ public enum RecordingLifecycle {
             }
         }
         return recovered
+    }
+
+    private static func removeSidecars(for streams: [AudioStream], in folder: URL) {
+        for stream in streams where stream.file == "audio/\(stream.kind.rawValue).caf" {
+            let caf = folder.appendingPathComponent(stream.file)
+            try? FileManager.default.removeItem(at: CAFStreamWriter.sidecarURL(for: caf))
+        }
     }
 
     /// Streams from the CAFs on disk, with the start offsets their writers saved in `audio/<kind>.json`
